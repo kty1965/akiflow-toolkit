@@ -177,6 +177,38 @@ describe("TaskCommandService", () => {
       expect("parent_id" in first).toBe(false);
     });
 
+    test("sends description and links on the create payload", async () => {
+      // Given: a capturing http port
+      const { port, calls } = createHttp();
+      const service = new TaskCommandService({ auth: buildAuth(), http: port, logger: createLogger() });
+
+      // When: createTask is called with description and links
+      await service.createTask({
+        title: "review",
+        description: "line 1\nline 2",
+        links: ["https://example.com/a", "https://example.com/b"],
+      });
+
+      // Then: both fields are on the wire payload as given
+      const first = calls[0].tasks[0] as CreateTaskPayload;
+      expect(first.description).toBe("line 1\nline 2");
+      expect(first.links).toEqual(["https://example.com/a", "https://example.com/b"]);
+    });
+
+    test("omits description and links when not given", async () => {
+      // Given: a capturing http port
+      const { port, calls } = createHttp();
+      const service = new TaskCommandService({ auth: buildAuth(), http: port, logger: createLogger() });
+
+      // When: createTask is called with a title only
+      await service.createTask({ title: "plain" });
+
+      // Then: neither key is present, so the server keeps its defaults
+      const first = calls[0].tasks[0] as CreateTaskPayload;
+      expect("description" in first).toBe(false);
+      expect("links" in first).toBe(false);
+    });
+
     test("retries on 5xx then succeeds", async () => {
       // Given: first call throws 503, second succeeds
       let attempts = 0;
