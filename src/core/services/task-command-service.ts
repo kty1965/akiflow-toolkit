@@ -41,6 +41,8 @@ export interface CreateTaskInput {
   projectId?: string;
   deadline?: string;
   parentId?: string;
+  description?: string;
+  links?: string[];
 }
 
 export interface UpdateTaskInput {
@@ -89,6 +91,8 @@ export class TaskCommandService {
     if (input.projectId !== undefined) payload.listId = input.projectId;
     if (input.deadline !== undefined) payload.due_date = input.deadline;
     if (input.parentId !== undefined) payload.data = { super_task_id: input.parentId };
+    if (input.description !== undefined) payload.description = input.description;
+    if (input.links !== undefined) payload.links = input.links;
 
     return this.patchSingle(payload, "createTask");
   }

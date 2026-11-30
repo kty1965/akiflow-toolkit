@@ -67,6 +67,8 @@ export interface CreateTaskPayload {
   duration?: number;
   listId?: string;
   due_date?: string;
+  description?: string;
+  links?: string[];
   data?: TaskData;
   global_created_at: string;
   global_updated_at: string;

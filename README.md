@@ -130,6 +130,8 @@ af auth
 # Use CLI
 af ls
 af add "New task" --today
+af add "Review PR" --description "notes" --link https://github.com/org/repo/pull/1 --json
+echo "long notes" | af add "From stdin" --description -
 
 # Setup MCP for Claude Code (stdio)
 af setup claude-code

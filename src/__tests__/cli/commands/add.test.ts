@@ -3,6 +3,7 @@ import {
   type AddCommandComponents,
   buildCreateInput,
   type CliWriter,
+  collectRepeatedFlag,
   createAddCommand,
   parseDurationMs,
   resolveDate,
@@ -12,6 +13,7 @@ import { ValidationError } from "@core/errors/index.ts";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
 import type { CreateTaskInput } from "@core/services/task-command-service.ts";
 import type { Task } from "@core/types.ts";
+import { runCommand } from "citty";
 
 function makeTask(overrides: Partial<Task> = {}): Task {
   return {
@@ -175,6 +177,55 @@ describe("buildCreateInput", () => {
     // Given: malformed time. When: built. Then: ValidationError.
     expect(() => buildCreateInput("task", { today: true, tomorrow: false, at: "25:99" }, now)).toThrow(ValidationError);
   });
+
+  test("--description and --link pass through to the create input", () => {
+    // Given: description and two links. When: built. Then: both are carried as given.
+    const input = buildCreateInput(
+      "task",
+      { today: false, tomorrow: false, description: "notes", links: ["https://a.example", "https://b.example"] },
+      now,
+    );
+    expect(input.description).toBe("notes");
+    expect(input.links).toEqual(["https://a.example", "https://b.example"]);
+  });
+
+  test("blank description and empty links are left off the create input", () => {
+    // Given: whitespace description, no links. When: built. Then: neither key is set.
+    const input = buildCreateInput("task", { today: false, tomorrow: false, description: "  ", links: [] }, now);
+    expect("description" in input).toBe(false);
+    expect("links" in input).toBe(false);
+  });
+
+  test("a non-URL --link raises ValidationError", () => {
+    // Given: a relative path as link. When: built. Then: ValidationError.
+    expect(() => buildCreateInput("task", { today: false, tomorrow: false, links: ["not a url"] }, now)).toThrow(
+      ValidationError,
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// collectRepeatedFlag
+// ---------------------------------------------------------------------------
+
+describe("collectRepeatedFlag", () => {
+  const cases: { name: string; give: string[]; want: string[] }[] = [
+    {
+      name: "space-separated repeats",
+      give: ["t", "--link", "https://a", "--link", "https://b"],
+      want: ["https://a", "https://b"],
+    },
+    { name: "equals form", give: ["t", "--link=https://a"], want: ["https://a"] },
+    { name: "missing value before another flag", give: ["t", "--link", "--json"], want: [] },
+    { name: "stops at -- terminator", give: ["t", "--", "--link", "https://a"], want: [] },
+    { name: "ignores similarly named flags", give: ["t", "--links", "https://a"], want: [] },
+  ];
+
+  for (const c of cases) {
+    test(c.name, () => {
+      expect(collectRepeatedFlag(c.give, "link")).toEqual(c.want);
+    });
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -221,5 +272,52 @@ describe("createAddCommand", () => {
     expect(payload.projectId).toBe("Work");
     expect(payload.datetime).toMatch(/T14:00:00$/);
     expect(chunks.join("")).toContain("Created");
+  });
+
+  test("parses repeated --link and --description from raw args", async () => {
+    // Given: a fake TaskCommand
+    const { service, calls } = createFakeTaskCommand();
+    const { stream } = capturingStream();
+    const cmd = createAddCommand({ taskCommand: service, logger: silentLogger() }, { stdout: stream });
+
+    // When: citty parses raw args with two --link flags
+    await runCommand(cmd, {
+      rawArgs: ["review", "--description", "body", "--link", "https://a.example", "--link=https://b.example"],
+    });
+
+    // Then: both links survive (citty alone would keep only the last one)
+    expect(calls.createTask[0].description).toBe("body");
+    expect(calls.createTask[0].links).toEqual(["https://a.example", "https://b.example"]);
+  });
+
+  test("--description - reads the description from stdin", async () => {
+    // Given: injected stdin content
+    const { service, calls } = createFakeTaskCommand();
+    const { stream } = capturingStream();
+    const cmd = createAddCommand(
+      { taskCommand: service, logger: silentLogger() },
+      { stdout: stream, readStdin: async () => "from\nstdin" },
+    );
+
+    // When: --description - is given
+    await runCommand(cmd, { rawArgs: ["review", "--description", "-"] });
+
+    // Then: the stdin text becomes the description
+    expect(calls.createTask[0].description).toBe("from\nstdin");
+  });
+
+  test("--json prints the created task as JSON with the full id", async () => {
+    // Given: a fake TaskCommand returning a known task
+    const { service } = createFakeTaskCommand();
+    const { stream, chunks } = capturingStream();
+    const cmd = createAddCommand({ taskCommand: service, logger: silentLogger() }, { stdout: stream });
+
+    // When: --json is given
+    await runCommand(cmd, { rawArgs: ["review", "--json"] });
+
+    // Then: stdout is parseable JSON carrying the full UUID, with no text summary mixed in
+    const parsed = JSON.parse(chunks.join(""));
+    expect(parsed.id).toBe("11111111-2222-3333-4444-555555555555");
+    expect(parsed.title).toBe("review");
   });
 });

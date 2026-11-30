@@ -26,6 +26,7 @@ export interface CliWriter {
 export interface AddCommandOptions {
   stdout?: CliWriter;
   now?: () => Date;
+  readStdin?: () => Promise<string>;
 }
 
 const DURATION_RE = /^(\d+)(ms|s|m|h)$/i;
@@ -35,6 +36,7 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 export function createAddCommand(components: AddCommandComponents, options: AddCommandOptions = {}) {
   const stdout = options.stdout ?? process.stdout;
   const now = options.now ?? (() => new Date());
+  const readStdin = options.readStdin ?? (() => Bun.stdin.text());
 
   return defineCommand({
     meta: { name: "add", description: "Create a new task" },
@@ -46,11 +48,20 @@ export function createAddCommand(components: AddCommandComponents, options: AddC
       at: { type: "string", description: "Time of day (HH:MM)" },
       duration: { type: "string", description: "Duration (e.g. 1h, 30m, 45s)" },
       project: { type: "string", alias: "p", description: "Project/List ID" },
+      description: { type: "string", description: "Task description/notes ('-' reads from stdin)" },
+      link: { type: "string", description: "URL to attach (repeatable)" },
+      json: { type: "boolean", description: "Emit the created task as JSON", default: false },
     },
-    async run({ args }) {
+    async run({ args, rawArgs }) {
       try {
         const title = String(args.title);
         if (!title.trim()) throw new ValidationError("title is required", "title");
+
+        const description =
+          args.description === "-" ? await readStdin() : args.description ? String(args.description) : undefined;
+        // citty keeps only the last value of a repeated string flag, so links are read from rawArgs.
+        const links = collectRepeatedFlag(rawArgs ?? [], "link");
+        if (links.length === 0 && typeof args.link === "string" && args.link) links.push(args.link);
 
         const input = buildCreateInput(
           title,
@@ -61,12 +72,14 @@ export function createAddCommand(components: AddCommandComponents, options: AddC
             at: args.at ? String(args.at) : undefined,
             duration: args.duration ? String(args.duration) : undefined,
             project: args.project ? String(args.project) : undefined,
+            description,
+            links,
           },
           now(),
         );
 
         const task = await components.taskCommand.createTask(input);
-        stdout.write(`${formatCreated(task)}\n`);
+        stdout.write(args.json ? `${JSON.stringify(task, null, 2)}\n` : `${formatCreated(task)}\n`);
       } catch (err) {
         handleCliError(err, components.logger);
       }
@@ -81,6 +94,27 @@ export interface AddFlags {
   at?: string;
   duration?: string;
   project?: string;
+  description?: string;
+  links?: string[];
+}
+
+export function collectRepeatedFlag(rawArgs: readonly string[], name: string): string[] {
+  const flag = `--${name}`;
+  const values: string[] = [];
+  for (let i = 0; i < rawArgs.length; i++) {
+    const arg = rawArgs[i];
+    if (arg === "--") break;
+    if (arg === flag) {
+      const next = rawArgs[i + 1];
+      if (next !== undefined && !next.startsWith("-")) {
+        values.push(next);
+        i++;
+      }
+    } else if (arg.startsWith(`${flag}=`)) {
+      values.push(arg.slice(flag.length + 1));
+    }
+  }
+  return values;
 }
 
 export function buildCreateInput(title: string, flags: AddFlags, now: Date): CreateTaskInput {
@@ -105,6 +139,17 @@ export function buildCreateInput(title: string, flags: AddFlags, now: Date): Cre
 
   if (flags.project) {
     input.projectId = flags.project;
+  }
+
+  if (flags.description?.trim()) {
+    input.description = flags.description;
+  }
+
+  if (flags.links && flags.links.length > 0) {
+    for (const link of flags.links) {
+      if (!URL.canParse(link)) throw new ValidationError(`invalid link: '${link}' (expected an absolute URL)`, "link");
+    }
+    input.links = flags.links;
   }
 
   return input;
