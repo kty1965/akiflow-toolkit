@@ -1,3 +1,10 @@
+# [1.9.0](https://github.com/kty1965/akiflow-toolkit/compare/v1.8.2...v1.9.0) (2026-11-30)
+
+
+### Features
+
+* **cli:** add description, link, json to af add ([9c2e458](https://github.com/kty1965/akiflow-toolkit/commit/9c2e45869a9935e03a5eaf171f9aac8bfb802a40))
+
 ## [1.8.2](https://github.com/kty1965/akiflow-toolkit/compare/v1.8.1...v1.8.2) (2026-11-19)
 
 
