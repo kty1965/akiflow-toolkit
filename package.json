@@ -36,7 +36,7 @@
     "commitlint": "bunx --bun commitlint --edit"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.12.1",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "chrono-node": "^2.9.0",
     "citty": "^0.2.1",
     "rrule": "^2.8.1",
@@ -44,8 +44,8 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.12",
-    "@commitlint/cli": "^20.5.0",
-    "@commitlint/config-conventional": "^20.5.0",
+    "@commitlint/cli": "^21.3.0",
+    "@commitlint/config-conventional": "^21.3.0",
     "@semantic-release/changelog": "^6.0.3",
     "@semantic-release/git": "^10.0.1",
     "@semantic-release/github": "^12.0.6",
