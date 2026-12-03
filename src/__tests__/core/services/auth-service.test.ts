@@ -1170,6 +1170,119 @@ describe("AuthService", () => {
         await expect(service.authenticate()).rejects.toBeInstanceOf(AuthSourceMissingError);
         expect(storage.state.saveCalls).toHaveLength(0);
       });
+
+      test("a stored refresh that returns another account's token is refused and the stored credentials are kept", async () => {
+        // Given: expired credentials for 1001 whose refresh comes back for 2002
+        const stored = makeCredentials({
+          accessToken: USER_ACCESS,
+          refreshToken: USER_RT,
+          expiresAt: Date.now() - 1000,
+          accountId: "1001",
+        });
+        const storage = createStorage(stored);
+        const refresher = accountRefresher({ [USER_RT]: FOREIGN_ACCESS });
+        const { logger, warnings } = recordingLogger();
+        const { service } = buildService({ storage: storage.port, refreshAccessToken: refresher.fn, logger });
+
+        // When/Then
+        await expect(service.authenticate()).rejects.toBeInstanceOf(AuthSourceMissingError);
+
+        // Then: exchanged once, never saved, and one warning without any token value
+        expect(refresher.calls).toEqual([USER_RT]);
+        expect(storage.state.saveCalls).toHaveLength(0);
+        expect(storage.state.current).toEqual(stored);
+        expect(warnings).toHaveLength(1);
+        const logged = JSON.stringify(warnings);
+        for (const secret of [USER_RT, FOREIGN_ACCESS, `${USER_RT}-rotated`, USER_ACCESS]) {
+          expect(logged).not.toContain(secret);
+        }
+      });
+
+      test("a stored refresh after a 401 that returns another account's token is never used", async () => {
+        // Given: credentials for 1001 that the API rejects, whose refresh comes back for 2002
+        const stored = makeCredentials({ accessToken: USER_ACCESS, refreshToken: USER_RT, accountId: "1001" });
+        const storage = createStorage(stored);
+        const { service } = buildService({
+          storage: storage.port,
+          refreshAccessToken: accountRefresher({ [USER_RT]: FOREIGN_ACCESS }).fn,
+          logger: recordingLogger().logger,
+        });
+        const unauthorized = new NetworkError("unauthorized", 401);
+        const tokensUsed: string[] = [];
+        const op = async (token: string) => {
+          tokensUsed.push(token);
+          throw unauthorized;
+        };
+
+        // When/Then
+        await expect(service.withAuth(op)).rejects.toBe(unauthorized);
+        expect(tokensUsed).toEqual([USER_ACCESS]);
+        expect(storage.state.saveCalls).toHaveLength(0);
+      });
+
+      test("a stored refresh whose token names no account is refused once an account is bound", async () => {
+        // Given
+        const stored = makeCredentials({ refreshToken: USER_RT, expiresAt: Date.now() - 1000, accountId: "1001" });
+        const storage = createStorage(stored);
+        const { service } = buildService({
+          storage: storage.port,
+          refreshAccessToken: accountRefresher({ [USER_RT]: accessTokenFor(undefined) }).fn,
+          logger: recordingLogger().logger,
+        });
+
+        // When/Then
+        await expect(service.authenticate()).rejects.toBeInstanceOf(AuthSourceMissingError);
+        expect(storage.state.saveCalls).toHaveLength(0);
+        expect(storage.state.current).toEqual(stored);
+      });
+
+      test("overlapping refreshes of different tokens each get their own exchange", async () => {
+        // Given: the user's refresh fails once (transient), so call 1 falls through to a
+        //        reader holding another account's token, whose exchange is still in flight
+        const stored = makeCredentials({
+          accessToken: USER_ACCESS,
+          refreshToken: USER_RT,
+          expiresAt: Date.now() - 1000,
+          accountId: "1001",
+        });
+        const storage = createStorage(stored);
+        const calls: string[] = [];
+        let releaseForeign: () => void = () => {};
+        const foreignExchange = new Promise<TokenRefreshResponse>((resolve) => {
+          releaseForeign = () =>
+            resolve({ token_type: "Bearer", expires_in: 1800, access_token: FOREIGN_ACCESS, refresh_token: "f2" });
+        });
+        const refresh = async (token: string): Promise<TokenRefreshResponse> => {
+          calls.push(token);
+          if (token === FOREIGN_RT) return foreignExchange;
+          if (calls.filter((t) => t === USER_RT).length === 1) throw new NetworkError("connection reset");
+          return { token_type: "Bearer", expires_in: 1800, access_token: USER_ACCESS, refresh_token: "u2" };
+        };
+        const { service } = buildService({
+          storage: storage.port,
+          browserReaders: [browserToken(FOREIGN_RT)],
+          refreshAccessToken: refresh,
+          logger: recordingLogger().logger,
+        });
+        const waitForCalls = async (n: number) => {
+          for (let i = 0; i < 50 && calls.length < n; i++) await new Promise((r) => setTimeout(r, 1));
+        };
+
+        // When: call 2 refreshes the stored token while call 1's foreign exchange is pending
+        const first = service.authenticate();
+        await waitForCalls(2);
+        const second = service.authenticate();
+        await waitForCalls(3);
+        releaseForeign();
+
+        // Then: call 2 made its own exchange and got its own account; call 1 refused the foreign one
+        expect(calls.slice(0, 3)).toEqual([USER_RT, FOREIGN_RT, USER_RT]);
+        const creds = await second;
+        expect(creds.accessToken).toBe(USER_ACCESS);
+        expect(creds.accountId).toBe("1001");
+        await expect(first).rejects.toBeInstanceOf(AuthSourceMissingError);
+        expect(storage.state.saveCalls.map((c) => [c.accessToken, c.accountId])).toEqual([[USER_ACCESS, "1001"]]);
+      });
     });
 
     describe("interactive paths", () => {
@@ -1294,6 +1407,33 @@ describe("AuthService", () => {
         expect(creds.source).toBe("cookie");
         expect(creds.accountId).toBeUndefined();
       });
+
+      test("af auth announces a switch when the stored refresh returns another account", async () => {
+        // Given: expired credentials for 1001 whose refresh comes back for 2002
+        const storage = createStorage(
+          makeCredentials({
+            accessToken: USER_ACCESS,
+            refreshToken: USER_RT,
+            expiresAt: Date.now() - 1000,
+            accountId: "1001",
+          }),
+        );
+        const { service } = buildService({
+          storage: storage.port,
+          refreshAccessToken: accountRefresher({ [USER_RT]: FOREIGN_ACCESS }).fn,
+        });
+        const notices: Array<{ from: string; to: string; savesSoFar: number }> = [];
+
+        // When
+        const creds = await service.authenticateInteractive({
+          onAccountSwitch: (change) => notices.push({ ...change, savesSoFar: storage.state.saveCalls.length }),
+        });
+
+        // Then: announced ahead of the save, and the new account is bound
+        expect(notices).toEqual([{ from: "1001", to: "2002", savesSoFar: 0 }]);
+        expect(creds.accessToken).toBe(FOREIGN_ACCESS);
+        expect(storage.state.current?.accountId).toBe("2002");
+      });
     });
 
     describe("stored account id", () => {
@@ -1311,6 +1451,27 @@ describe("AuthService", () => {
 
         // Then
         expect(storage.state.current?.accountId).toBe("1001");
+      });
+
+      test("a legacy auth.json whose access token names the account keeps it across a refresh", async () => {
+        // Given: credentials written before account binding, for 1001, about to expire
+        const storage = createStorage(
+          makeCredentials({ accessToken: USER_ACCESS, refreshToken: USER_RT, expiresAt: Date.now() + 1000 }),
+        );
+        const { logger, warnings } = recordingLogger();
+        const { service } = buildService({
+          storage: storage.port,
+          refreshAccessToken: accountRefresher({ [USER_RT]: USER_ACCESS }).fn,
+          logger,
+        });
+
+        // When
+        const creds = await service.authenticate();
+
+        // Then
+        expect(creds.refreshToken).toBe(`${USER_RT}-rotated`);
+        expect(storage.state.current?.accountId).toBe("1001");
+        expect(warnings).toHaveLength(0);
       });
 
       test("a legacy auth.json without an id is bound to its stored access token's account", async () => {
