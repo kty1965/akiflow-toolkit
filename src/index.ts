@@ -1,11 +1,13 @@
 #!/usr/bin/env bun
-export {};
+import { detectMcpMode } from "./mcp-mode.ts";
 
-if (process.argv.includes("--mcp")) {
+const mode = detectMcpMode(process.argv);
+
+if (mode.mcp) {
   // MCP mode: stdout reserved for JSON-RPC. All logging goes to stderr (ADR-0009 / H2).
   const { composeApp } = await import("./composition.ts");
   const components = composeApp();
-  if (process.argv.includes("--http")) {
+  if (mode.http) {
     const { startMcpHttpServer } = await import("./mcp/http-server.ts");
     await startMcpHttpServer(components);
   } else {

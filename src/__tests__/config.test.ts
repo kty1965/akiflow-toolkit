@@ -24,6 +24,14 @@ describe("loadConfig", () => {
     expect(config.logLevel).toBe("warn");
   });
 
+  test("--mcp inside a CLI command keeps the CLI log level", () => {
+    // Given: a task title of --mcp passed after --
+    const config = loadConfig({ env: { HOME: "/home/tester" }, argv: ["bun", "src/index.ts", "add", "--", "--mcp"] });
+
+    // Then: the CLI default applies, not the MCP one
+    expect(config.logLevel).toBe("info");
+  });
+
   test("AF_DEBUG=1 overrides default level to debug", () => {
     // Given: AF_DEBUG=1 and no explicit LOG_LEVEL
     const config = loadConfig({ env: { HOME: "/home/tester", AF_DEBUG: "1" }, argv: ["bun"] });

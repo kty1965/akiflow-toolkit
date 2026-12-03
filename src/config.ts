@@ -6,6 +6,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { LogLevel } from "@core/ports/logger-port.ts";
+import { detectMcpMode } from "./mcp-mode.ts";
 
 const APP_NAME = "akiflow";
 const DEFAULT_API_BASE_URL = "https://api.akiflow.com";
@@ -85,7 +86,7 @@ function parseBaseUrl(value: string | undefined, fallback: string, field: string
 export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
   const env = options.env ?? process.env;
   const argv = options.argv ?? process.argv;
-  const isMcp = argv.includes("--mcp");
+  const isMcp = detectMcpMode(argv).mcp;
 
   const fallbackLevel: LogLevel = env.AF_DEBUG === "1" ? "debug" : isMcp ? "warn" : "info";
   const logLevel = parseLogLevel(env.LOG_LEVEL, fallbackLevel);
