@@ -1,3 +1,10 @@
+## [1.10.2](https://github.com/kty1965/akiflow-toolkit/compare/v1.10.1...v1.10.2) (2026-12-03)
+
+
+### Bug Fixes
+
+* **cli:** only enter mcp mode when --mcp leads the command line ([145977b](https://github.com/kty1965/akiflow-toolkit/commit/145977ba11a588c20594248b36891abd8ed09638))
+
 ## [1.10.1](https://github.com/kty1965/akiflow-toolkit/compare/v1.10.0...v1.10.1) (2026-12-03)
 
 
