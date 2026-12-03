@@ -11,7 +11,6 @@ import { detectMcpMode } from "./mcp-mode.ts";
 const APP_NAME = "akiflow";
 const DEFAULT_API_BASE_URL = "https://api.akiflow.com";
 const DEFAULT_AUTH_BASE_URL = "https://web.akiflow.com";
-const DEFAULT_CDP_PORT = 9222;
 const DEFAULT_CACHE_TTL = 30;
 const VALID_LEVELS: readonly LogLevel[] = ["trace", "debug", "info", "warn", "error", "silent"];
 
@@ -22,7 +21,6 @@ export interface AppConfig {
   readonly cacheDir: string;
   readonly apiBaseUrl: string;
   readonly authBaseUrl: string;
-  readonly cdpPort: number;
   readonly cacheTtlSeconds: number;
 }
 
@@ -100,7 +98,6 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     cacheDir: resolveCacheDir(env),
     apiBaseUrl: parseBaseUrl(env.AF_API_BASE_URL, DEFAULT_API_BASE_URL, "AF_API_BASE_URL", allowInsecure),
     authBaseUrl: parseBaseUrl(env.AF_AUTH_BASE_URL, DEFAULT_AUTH_BASE_URL, "AF_AUTH_BASE_URL", allowInsecure),
-    cdpPort: parseNumber(env.AF_CDP_PORT, DEFAULT_CDP_PORT),
     cacheTtlSeconds: parseNumber(env.AF_CACHE_TTL_SECONDS, DEFAULT_CACHE_TTL),
   };
 

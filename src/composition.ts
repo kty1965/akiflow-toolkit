@@ -47,7 +47,6 @@ export function composeApp(): AppComponents {
   const cdpLogin = new CdpBrowserLogin({
     logger,
     userDataDir: join(config.configDir, "cdp-profile"),
-    port: config.cdpPort,
     validateTokenFn,
   });
   const authService = new AuthService({

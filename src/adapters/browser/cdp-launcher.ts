@@ -1,18 +1,20 @@
 // ---------------------------------------------------------------------------
 // CDP Browser Login — ADR-0003 Tier 3
-// Launches Chrome with --remote-debugging-port, connects via CDP WebSocket,
-// and captures access/refresh tokens from /oauth/refreshToken or /user/me
-// responses. No Puppeteer dependency — pure node:child_process + WebSocket.
+// Launches Chrome with --remote-debugging-pipe, attaches to the login page
+// over that pipe, and captures access/refresh tokens from /oauth/refreshToken
+// or /user/me responses. No Puppeteer dependency — Bun.spawn + cdp-pipe.ts.
 // ---------------------------------------------------------------------------
 
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { BrowserDataError } from "@core/errors/index.ts";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
 import type { ExtractedToken } from "@core/types.ts";
 import { isAkiflowHost } from "./akiflow-host.ts";
+import { type CdpChildProcess, CdpConnection, type SpawnFn, spawnWithCdpPipe } from "./cdp-pipe.ts";
 
-const DEFAULT_PORT = 9222;
+export type { CdpChildProcess, CdpPipe, SpawnFn } from "./cdp-pipe.ts";
+
 const DEFAULT_LOGIN_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_DISCOVERY_TIMEOUT_MS = 10_000;
 const DISCOVERY_POLL_INTERVAL_MS = 100;
@@ -64,25 +66,6 @@ export const STORED_ACCOUNTS_EXPRESSION = `(async () => {
 
 class CdpSocketClosedError extends BrowserDataError {}
 
-// Security (SECURITY-AUDIT-REPORT S-13): reject CDP endpoints that a local
-// port squatter could masquerade as. We validate the Browser identity from
-// /json/version and insist the WebSocket URL points at localhost on the
-// exact port we told Chrome to use.
-const BROWSER_ID_PATTERN = /^(?:HeadlessChrome|Chrome|Chromium|Brave|Arc|Edg|Edge)\/\d/;
-
-export function isLocalDebuggerUrl(url: string, expectedPort: number): boolean {
-  let u: URL;
-  try {
-    u = new URL(url);
-  } catch {
-    return false;
-  }
-  if (u.protocol !== "ws:") return false;
-  if (u.hostname !== "127.0.0.1" && u.hostname !== "localhost") return false;
-  if (u.port !== String(expectedPort)) return false;
-  return true;
-}
-
 function isAkiflowPageUrl(url: string | null): boolean {
   if (!url) return false;
   try {
@@ -94,23 +77,6 @@ function isAkiflowPageUrl(url: string | null): boolean {
 
 // --- Injection-friendly minimal interfaces --------------------------------
 
-export interface CdpChildProcess {
-  kill(signal?: NodeJS.Signals | number): boolean;
-}
-
-export type SpawnFn = (
-  command: string,
-  args: readonly string[],
-  options?: { stdio?: "ignore" | "inherit" | "pipe" },
-) => CdpChildProcess;
-
-export interface CdpFetchResponse {
-  ok: boolean;
-  json(): Promise<unknown>;
-}
-
-export type FetchFn = (url: string) => Promise<CdpFetchResponse>;
-
 export interface CdpWebSocketEvent {
   data?: unknown;
   code?: number;
@@ -120,35 +86,94 @@ export interface CdpWebSocketEvent {
 
 export type CdpWebSocketEventName = "open" | "message" | "close" | "error";
 
+/**
+ * WebSocket-shaped view of one attached page session. waitForLogin() only
+ * needs this surface, so it stays independent of the transport underneath.
+ */
 export interface MinimalWebSocket {
   send(data: string): void;
   close(code?: number, reason?: string): void;
   addEventListener(event: CdpWebSocketEventName, handler: (ev: CdpWebSocketEvent) => void): void;
 }
 
-export type CreateWebSocketFn = (url: string) => MinimalWebSocket;
+/**
+ * A page target attached as a flattened session on the browser pipe.
+ * Command ids are remapped onto the connection's id space so they cannot
+ * collide with browser-level calls; replies are handed back with the ids
+ * waitForLogin() chose.
+ */
+class CdpPipeSession implements MinimalWebSocket {
+  private readonly listeners: Record<CdpWebSocketEventName, Array<(ev: CdpWebSocketEvent) => void>> = {
+    open: [],
+    message: [],
+    close: [],
+    error: [],
+  };
+  private readonly localIds = new Map<number, number>();
+  private open = true;
+  private closeEvent: CdpWebSocketEvent | null = null;
+
+  constructor(
+    private readonly connection: CdpConnection,
+    private readonly sessionId: string,
+  ) {
+    connection.registerSession(sessionId, {
+      onMessage: (message) => this.deliver(message),
+      onDetached: (reason) => this.detached(reason),
+    });
+  }
+
+  send(data: string): void {
+    if (!this.open) return;
+    const command = JSON.parse(data) as { id: number; method: string; params?: Record<string, unknown> };
+    const wireId = this.connection.post(command.method, command.params ?? {}, this.sessionId);
+    this.localIds.set(wireId, command.id);
+  }
+
+  close(): void {
+    if (!this.open) return;
+    this.open = false;
+    this.connection.unregisterSession(this.sessionId);
+    if (!this.connection.closed) this.connection.post("Target.detachFromTarget", { sessionId: this.sessionId });
+  }
+
+  // Listeners are added after the session is attached, so "open" and an
+  // early "close" are replayed to late listeners instead of being lost.
+  addEventListener(event: CdpWebSocketEventName, handler: (ev: CdpWebSocketEvent) => void): void {
+    this.listeners[event].push(handler);
+    if (event === "open") {
+      queueMicrotask(() => {
+        if (this.open) handler({});
+      });
+    } else if (event === "close" && this.closeEvent) {
+      const ev = this.closeEvent;
+      queueMicrotask(() => handler(ev));
+    }
+  }
+
+  private deliver(message: Record<string, unknown>): void {
+    if (!this.open) return;
+    const { sessionId: _sessionId, ...rest } = message;
+    const wireId = readNumber(message, "id");
+    if (wireId !== null) {
+      const localId = this.localIds.get(wireId);
+      if (localId === undefined) return;
+      this.localIds.delete(wireId);
+      rest.id = localId;
+    }
+    for (const h of this.listeners.message) h({ data: JSON.stringify(rest) });
+  }
+
+  private detached(reason: string): void {
+    if (this.closeEvent) return;
+    this.open = false;
+    this.connection.unregisterSession(this.sessionId);
+    this.closeEvent = { reason };
+    for (const h of this.listeners.close) h(this.closeEvent);
+  }
+}
 
 // --- Default platform-bound implementations -------------------------------
-
-const defaultSpawn: SpawnFn = (cmd, args, opts) =>
-  spawn(cmd, args as string[], { stdio: opts?.stdio ?? "ignore", detached: false });
-
-const defaultFetch: FetchFn = async (url) => {
-  const res = await fetch(url);
-  return {
-    ok: res.ok,
-    json: () => res.json(),
-  };
-};
-
-const defaultCreateWebSocket: CreateWebSocketFn = (url) => {
-  const ws = new WebSocket(url);
-  return {
-    send: (data) => ws.send(data),
-    close: (code, reason) => ws.close(code, reason),
-    addEventListener: (event, handler) => ws.addEventListener(event, handler as EventListenerOrEventListenerObject),
-  };
-};
 
 const defaultExists = (path: string): boolean => existsSync(path);
 
@@ -171,23 +196,18 @@ const defaultWhich = (cmd: string): string | null => {
 export interface CdpBrowserLoginOptions {
   logger: LoggerPort;
   userDataDir: string;
-  port?: number;
   chromePath?: string;
   loginTimeoutMs?: number;
   discoveryTimeoutMs?: number;
   storagePollIntervalMs?: number;
   // Injection seams (default to real platform implementations)
   spawnFn?: SpawnFn;
-  fetchFn?: FetchFn;
-  createWebSocketFn?: CreateWebSocketFn;
   existsFn?: (path: string) => boolean;
   whichFn?: (cmd: string) => string | null;
   platform?: NodeJS.Platform;
   /**
-   * Optional additional validation of a captured token before it is accepted
-   * (SECURITY-AUDIT-REPORT S-13). Typical impl: call Akiflow API with the
-   * new Bearer JWT and confirm 200 OK — this detects a port-squat attacker
-   * that injected a bogus token via fake CDP responses.
+   * Optional check of a captured token before it is accepted, e.g. a call to
+   * the Akiflow API with the new Bearer JWT that must succeed.
    *
    * Returning `false` makes `login()` reject the capture and throw.
    */
@@ -213,14 +233,11 @@ const MAC_CHROME_LABEL: Record<string, string> = {
 export class CdpBrowserLogin {
   private readonly logger: LoggerPort;
   private readonly userDataDir: string;
-  private readonly port: number;
   private readonly chromePath: string | undefined;
   private readonly loginTimeoutMs: number;
   private readonly discoveryTimeoutMs: number;
   private readonly storagePollIntervalMs: number;
   private readonly spawnFn: SpawnFn;
-  private readonly fetchFn: FetchFn;
-  private readonly createWebSocketFn: CreateWebSocketFn;
   private readonly existsFn: (path: string) => boolean;
   private readonly whichFn: (cmd: string) => string | null;
   private readonly platform: NodeJS.Platform;
@@ -229,14 +246,11 @@ export class CdpBrowserLogin {
   constructor(options: CdpBrowserLoginOptions) {
     this.logger = options.logger;
     this.userDataDir = options.userDataDir;
-    this.port = options.port ?? DEFAULT_PORT;
     this.chromePath = options.chromePath;
     this.loginTimeoutMs = options.loginTimeoutMs ?? DEFAULT_LOGIN_TIMEOUT_MS;
     this.discoveryTimeoutMs = options.discoveryTimeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS;
     this.storagePollIntervalMs = options.storagePollIntervalMs ?? DEFAULT_STORAGE_POLL_INTERVAL_MS;
-    this.spawnFn = options.spawnFn ?? defaultSpawn;
-    this.fetchFn = options.fetchFn ?? defaultFetch;
-    this.createWebSocketFn = options.createWebSocketFn ?? defaultCreateWebSocket;
+    this.spawnFn = options.spawnFn ?? spawnWithCdpPipe;
     this.existsFn = options.existsFn ?? defaultExists;
     this.whichFn = options.whichFn ?? defaultWhich;
     this.platform = options.platform ?? process.platform;
@@ -256,52 +270,49 @@ export class CdpBrowserLogin {
     }
 
     const url = loginUrl ?? DEFAULT_LOGIN_URL;
-    this.logger.info(`[cdp] launching ${chromePath} on port ${this.port}`);
+    this.logger.info(`[cdp] launching ${chromePath}`);
     const child = this.launchChrome(chromePath, url);
-    let ws: MinimalWebSocket | null = null;
+    const connection = new CdpConnection(child.pipe);
+    let session: MinimalWebSocket | null = null;
     try {
-      await this.getWebSocketUrl();
+      await connection.call("Browser.getVersion", {}, this.discoveryTimeoutMs);
       const deadline = Date.now() + this.loginTimeoutMs;
       let captured: ExtractedToken | null = null;
       let reattaches = 0;
       while (!captured) {
-        const pageWsUrl = await this.getPageDebuggerUrl();
-        ws = this.createWebSocketFn(pageWsUrl);
+        session = await this.attachToPage(connection);
         try {
-          captured = await this.waitForLogin(ws, Math.max(0, deadline - Date.now()));
+          captured = await this.waitForLogin(session, Math.max(0, deadline - Date.now()));
         } catch (err) {
-          // The page socket can drop while Chrome itself is still running
+          // The page session can drop while Chrome itself is still running
           // (target swap during the login redirect, tab closed and reopened).
-          // Re-discover the page and attach again; if Chrome is gone,
-          // getPageDebuggerUrl() times out and that error surfaces instead.
+          // Re-discover the page and attach again; if Chrome is gone, the
+          // pipe is closed and attachToPage() fails with that instead.
           if (!(err instanceof CdpSocketClosedError) || Date.now() >= deadline) throw err;
           if (reattaches >= MAX_REATTACHES) throw err;
           reattaches += 1;
           this.logger.info(`[cdp] ${err.message} — reattaching to the page (${reattaches}/${MAX_REATTACHES})`);
-          ws = null;
+          session.close();
+          session = null;
           await sleep(REATTACH_DELAY_MS);
         }
       }
       const token: ExtractedToken = { ...captured, browser: this.labelFor(chromePath) };
 
-      // Security (SECURITY-AUDIT-REPORT S-13): if a validator is configured,
-      // round-trip the captured token through it before accepting. Rejects
-      // attacker-injected tokens that Akiflow's real API would refuse.
       if (this.validateTokenFn) {
         const ok = await this.validateTokenFn(token);
         if (!ok) {
-          throw new BrowserDataError("captured CDP token failed validation — possible port squat, discarding");
+          throw new BrowserDataError("captured CDP token failed validation — discarding");
         }
       }
 
       return token;
     } finally {
-      if (ws) {
-        try {
-          ws.close();
-        } catch {
-          // best-effort cleanup
-        }
+      try {
+        session?.close();
+        connection.close();
+      } catch {
+        // best-effort cleanup
       }
       try {
         child.kill("SIGTERM");
@@ -329,111 +340,62 @@ export class CdpBrowserLogin {
     return null;
   }
 
-  /** Spawn Chrome with CDP enabled. Caller must kill the returned process. */
+  /**
+   * Spawn Chrome with CDP enabled. Caller must kill the returned process.
+   *
+   * DevTools runs over the inherited fds 3/4 instead of a TCP port, so there
+   * is no loopback endpoint another local account could connect to while
+   * the login window is open, or bind first to impersonate Chrome. Without
+   * a WebSocket server there is no Origin check, so no --remote-allow-origins.
+   */
   launchChrome(chromePath: string, loginUrl: string): CdpChildProcess {
     const args = [
-      `--remote-debugging-port=${this.port}`,
+      "--remote-debugging-pipe",
       `--user-data-dir=${this.userDataDir}`,
-      "--remote-allow-origins=*",
       "--no-first-run",
       "--no-default-browser-check",
       loginUrl,
     ];
-    return this.spawnFn(chromePath, args, { stdio: "ignore" });
+    return this.spawnFn(chromePath, args);
   }
 
   /**
-   * Poll `/json/version` until Chrome exposes a webSocketDebuggerUrl.
-   *
-   * Security (SECURITY-AUDIT-REPORT S-13): reject responses whose `Browser`
-   * identity is not a known Chromium family, or whose `webSocketDebuggerUrl`
-   * is not `ws://127.0.0.1:<this.port>/…`. Both defend against a local
-   * process that squatted our port before Chrome started and is serving a
-   * malicious CDP endpoint.
+   * Find the login page target and attach to it. The browser-level session
+   * on the pipe cannot receive `Network.*` events, so waitForLogin() needs a
+   * page session; `flatten: true` lets that session share the pipe, its
+   * messages tagged with a `sessionId`.
    */
-  async getWebSocketUrl(): Promise<string> {
-    const endpoint = `http://127.0.0.1:${this.port}/json/version`;
+  async attachToPage(connection: CdpConnection): Promise<MinimalWebSocket> {
+    const targetId = await this.findPageTarget(connection);
+    const result = await connection.call("Target.attachToTarget", { targetId, flatten: true }, this.discoveryTimeoutMs);
+    const sessionId = readString(result, "sessionId");
+    if (!sessionId) throw new BrowserDataError(`CDP Target.attachToTarget returned no sessionId for ${targetId}`);
+    return new CdpPipeSession(connection, sessionId);
+  }
+
+  private async findPageTarget(connection: CdpConnection): Promise<string> {
     const start = Date.now();
     let lastError: unknown;
 
     while (Date.now() - start < this.discoveryTimeoutMs) {
+      if (connection.closed) {
+        throw new BrowserDataError("Chrome closed the DevTools pipe before a page target appeared");
+      }
       try {
-        const res = await this.fetchFn(endpoint);
-        if (res.ok) {
-          const json = await res.json();
-
-          const browserId = readString(json, "Browser");
-          if (browserId && !BROWSER_ID_PATTERN.test(browserId)) {
-            throw new BrowserDataError(
-              `CDP endpoint on port ${this.port} has unexpected Browser identity '${browserId}' — aborting (possible port squat)`,
-            );
-          }
-
-          const wsUrl = readString(json, "webSocketDebuggerUrl");
-          if (wsUrl && !isLocalDebuggerUrl(wsUrl, this.port)) {
-            throw new BrowserDataError(
-              `CDP webSocketDebuggerUrl '${wsUrl}' is not ws://127.0.0.1:${this.port}/… — aborting (possible port squat)`,
-            );
-          }
-          if (wsUrl) return wsUrl;
-        }
+        const result = await connection.call("Target.getTargets", {}, this.discoveryTimeoutMs);
+        const infos = Array.isArray(result.targetInfos) ? result.targetInfos : [];
+        const pages = infos.filter((info) => readString(info, "type") === "page");
+        const akiflowPage = pages.find((info) => isAkiflowPageUrl(readString(info, "url")));
+        const targetId = readString(akiflowPage ?? pages[0], "targetId");
+        if (targetId) return targetId;
       } catch (err) {
+        if (connection.closed) throw err;
         lastError = err;
       }
       await sleep(DISCOVERY_POLL_INTERVAL_MS);
     }
     const errSuffix = lastError ? ` (last error: ${(lastError as Error).message})` : "";
-    throw new BrowserDataError(
-      `CDP discovery timed out after ${this.discoveryTimeoutMs}ms on port ${this.port}${errSuffix}`,
-    );
-  }
-
-  /**
-   * Poll `/json/list` for the launched tab's page-level `webSocketDebuggerUrl`.
-   *
-   * The browser-level socket from `getWebSocketUrl()` cannot receive
-   * `Network.*` events — Chrome's browser session doesn't support the
-   * Network domain there (`Network.enable` replies with "wasn't found") —
-   * so `waitForLogin()` must attach to the page target directly.
-   *
-   * Security (SECURITY-AUDIT-REPORT S-13): same port-squat defense as
-   * `getWebSocketUrl()` — reject a page `webSocketDebuggerUrl` that isn't
-   * `ws://127.0.0.1:<this.port>/…`.
-   */
-  async getPageDebuggerUrl(): Promise<string> {
-    const endpoint = `http://127.0.0.1:${this.port}/json/list`;
-    const start = Date.now();
-    let lastError: unknown;
-
-    while (Date.now() - start < this.discoveryTimeoutMs) {
-      try {
-        const res = await this.fetchFn(endpoint);
-        if (res.ok) {
-          const json = await res.json();
-          if (Array.isArray(json)) {
-            const pages = json.filter((entry) => readString(entry, "type") === "page");
-            const akiflowPage = pages.find((entry) => isAkiflowPageUrl(readString(entry, "url")));
-            for (const entry of akiflowPage ? [akiflowPage] : pages) {
-              const wsUrl = readString(entry, "webSocketDebuggerUrl");
-              if (!wsUrl) continue;
-              if (!isLocalDebuggerUrl(wsUrl, this.port)) {
-                throw new BrowserDataError(
-                  `CDP page target webSocketDebuggerUrl '${wsUrl}' is not ws://127.0.0.1:${this.port}/… — aborting (possible port squat)`,
-                );
-              }
-              return wsUrl;
-            }
-          }
-        }
-      } catch (err) {
-        lastError = err;
-      }
-      await sleep(DISCOVERY_POLL_INTERVAL_MS);
-    }
-    const errSuffix = lastError ? ` (last error: ${(lastError as Error).message})` : "";
-    throw new BrowserDataError(
-      `CDP page target discovery timed out after ${this.discoveryTimeoutMs}ms on port ${this.port}${errSuffix}`,
-    );
+    throw new BrowserDataError(`CDP page target discovery timed out after ${this.discoveryTimeoutMs}ms${errSuffix}`);
   }
 
   /**
@@ -489,12 +451,16 @@ export class CdpBrowserLogin {
 
       ws.addEventListener("close", (ev) => {
         settle(() =>
-          reject(new CdpSocketClosedError(`CDP WebSocket closed before token captured (code=${ev.code ?? "n/a"})`)),
+          reject(
+            new CdpSocketClosedError(
+              `CDP session closed before token captured (${ev.reason ?? `code=${ev.code ?? "n/a"}`})`,
+            ),
+          ),
         );
       });
 
       ws.addEventListener("error", (ev) => {
-        settle(() => reject(new BrowserDataError(`CDP WebSocket error: ${ev.message ?? "unknown"}`)));
+        settle(() => reject(new BrowserDataError(`CDP session error: ${ev.message ?? "unknown"}`)));
       });
 
       ws.addEventListener("message", (ev) => {
