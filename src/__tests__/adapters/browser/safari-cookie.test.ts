@@ -225,6 +225,45 @@ describe("SafariCookieReader", () => {
     expect(result?.refreshToken).toBe(refresh);
     expect(result?.accessToken).toBe(""); // signals caller to exchange refresh → access
   });
+
+  test.each([
+    "akiflow.com.evil.net",
+    ".akiflow.com.evil.net",
+    "evilakiflow.com",
+  ])("ignores a token-bearing cookie from look-alike domain %s", async (domain) => {
+    if (process.platform !== "darwin") return;
+    const buf = buildBinaryCookies([
+      { domain, name: "remember_web_abc123", path: "/", value: `{"refresh":"def50200${"a".repeat(250)}"}` },
+    ]);
+    await writeFile(cookiesPath, buf);
+    const reader = new SafariCookieReader(silentLogger, cookiesPath);
+
+    expect(await reader.extract()).toBeNull();
+  });
+
+  test.each([
+    ".akiflow.com",
+    "web.akiflow.com",
+    "Web.Akiflow.COM",
+  ])("accepts a token-bearing cookie from Akiflow domain %s", async (domain) => {
+    if (process.platform !== "darwin") return;
+    const refresh = `def50200${"b".repeat(250)}`;
+    const buf = buildBinaryCookies([
+      {
+        domain: "akiflow.com.evil.net",
+        name: "remember_web_evil",
+        path: "/",
+        value: `{"refresh":"def50200${"a".repeat(250)}"}`,
+      },
+      { domain, name: "remember_web_abc123", path: "/", value: `{"refresh":"${refresh}"}` },
+    ]);
+    await writeFile(cookiesPath, buf);
+    const reader = new SafariCookieReader(silentLogger, cookiesPath);
+
+    const result = await reader.extract();
+
+    expect(result?.refreshToken).toBe(refresh);
+  });
 });
 
 describe("defaultSafariCookiesPath", () => {

@@ -68,6 +68,7 @@ export class ChromeCookieReader implements BrowserDataPort {
   constructor(
     private readonly browser: BrowserProfile,
     private readonly logger: LoggerPort,
+    private readonly readKeychainPassword: (service: string) => string = getKeychainPassword,
   ) {}
 
   async extract(): Promise<ExtractedToken | null> {
@@ -79,7 +80,7 @@ export class ChromeCookieReader implements BrowserDataPort {
     // Step 1: Get Keychain password (may trigger macOS security prompt)
     let keychainPassword: string;
     try {
-      keychainPassword = getKeychainPassword(this.browser.keychainService);
+      keychainPassword = this.readKeychainPassword(this.browser.keychainService);
     } catch {
       this.logger.warn(`[cookie] ${this.browser.name}: Keychain access failed — skipping cookie extraction`);
       return null;
@@ -97,11 +98,13 @@ export class ChromeCookieReader implements BrowserDataPort {
     }
 
     try {
+      // The dot in '%.akiflow.com' keeps look-alike hosts such as evilakiflow.com
+      // out. SQLite LIKE is case-insensitive for ASCII.
       const rows = db
         .query(
           `SELECT name, encrypted_value, host_key
            FROM cookies
-           WHERE host_key LIKE '%akiflow.com'
+           WHERE (host_key LIKE 'akiflow.com' OR host_key LIKE '%.akiflow.com')
              AND name LIKE 'remember_web_%'
            ORDER BY last_access_utc DESC`,
         )

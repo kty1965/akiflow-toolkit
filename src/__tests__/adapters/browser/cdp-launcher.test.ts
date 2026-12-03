@@ -398,6 +398,39 @@ describe("getPageDebuggerUrl", () => {
     expect(ws).toBe("ws://127.0.0.1:9999/devtools/page/aki");
   });
 
+  test("does not treat a look-alike host as the akiflow page", async () => {
+    // Given: look-alike tabs listed before the real Akiflow tab
+    const fetchFn = mock(
+      async (): Promise<CdpFetchResponse> => ({
+        ok: true,
+        json: async () => [
+          {
+            type: "page",
+            url: "https://akiflow.com.evil.net/login",
+            webSocketDebuggerUrl: "ws://127.0.0.1:9999/devtools/page/evil1",
+          },
+          {
+            type: "page",
+            url: "https://evilakiflow.com/",
+            webSocketDebuggerUrl: "ws://127.0.0.1:9999/devtools/page/evil2",
+          },
+          {
+            type: "page",
+            url: "https://web.akiflow.com/auth/login",
+            webSocketDebuggerUrl: "ws://127.0.0.1:9999/devtools/page/aki",
+          },
+        ],
+      }),
+    );
+    const login = makeLogin({ fetchFn });
+
+    // When
+    const ws = await login.getPageDebuggerUrl();
+
+    // Then
+    expect(ws).toBe("ws://127.0.0.1:9999/devtools/page/aki");
+  });
+
   test("throws BrowserDataError when discovery exceeds the configured timeout", async () => {
     // Given: /json/list never lists a page target (e.g. Chrome still starting)
     const fetchFn = mock(

@@ -12,11 +12,11 @@ import { join } from "node:path";
 import type { BrowserDataPort } from "@core/ports/browser-data-port.ts";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
 import type { ExtractedToken } from "@core/types.ts";
+import { isAkiflowHost } from "./akiflow-host.ts";
 
 const MAGIC = "cook";
 const PAGE_HEADER = 0x00000100;
 const COOKIE_HEADER_SIZE = 56; // bytes before strings region within a cookie record
-const AKIFLOW_DOMAIN_SUFFIX = "akiflow.com";
 const AKIFLOW_COOKIE_PREFIX = "remember_web_";
 
 // Bearer-usable token patterns — see chrome-cookie.ts for rationale. Safari
@@ -85,9 +85,7 @@ export class SafariCookieReader implements BrowserDataPort {
       return null;
     }
 
-    const akiflow = cookies.filter(
-      (c) => c.domain.includes(AKIFLOW_DOMAIN_SUFFIX) && c.name.startsWith(AKIFLOW_COOKIE_PREFIX),
-    );
+    const akiflow = cookies.filter((c) => isAkiflowHost(c.domain) && c.name.startsWith(AKIFLOW_COOKIE_PREFIX));
     if (akiflow.length === 0) {
       this.logger.debug("[safari] no akiflow remember_web cookies found");
       return null;

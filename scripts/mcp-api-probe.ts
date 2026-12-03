@@ -16,6 +16,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { loadConfig } from "../src/config.ts";
 
 const SHOW_TOKEN = process.argv.includes("--show-token");
 
@@ -33,6 +34,16 @@ function section(title: string): void {
 }
 function kv(k: string, v: unknown): void {
   process.stdout.write(`  ${c.dim(`${k.padEnd(18)}`)} ${String(v)}\n`);
+}
+
+// --- 0) Resolve API base URL (same https-only rules as the CLI) ----------
+
+let API_BASE: string;
+try {
+  API_BASE = loadConfig().apiBaseUrl;
+} catch (err) {
+  process.stdout.write(`${c.red("✗ config:")} ${(err as Error).message}\n`);
+  process.exit(2);
 }
 
 // --- 1) Load auth.json ----------------------------------------------------
@@ -100,7 +111,6 @@ if (!accessToken) {
 
 // --- 2) Fire the same GET /v5/tasks call as TaskQueryService --------------
 
-const API_BASE = process.env.AF_API_BASE_URL ?? "https://api.akiflow.com";
 const PATH = "/v5/tasks?limit=2500";
 const url = `${API_BASE}${PATH}`;
 

@@ -5,6 +5,7 @@
 // ---------------------------------------------------------------------------
 
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
+import { Writable } from "node:stream";
 import { ValidationError } from "@core/errors/index.ts";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
 import type { AuthStatus, Credentials } from "@core/types.ts";
@@ -32,17 +33,42 @@ export type StdinReader = () => Promise<string>;
 
 const AUTH_SUBCOMMAND_NAMES = new Set(["status", "logout", "refresh"]);
 
-const defaultStdinReader: StdinReader = async () => {
-  const rl: ReadlineInterface = createInterface({ input: process.stdin, output: process.stderr });
-  try {
-    process.stderr.write("Paste refresh_token and press Enter:\n");
-    return await new Promise<string>((resolve) => {
-      rl.question("> ", (answer) => resolve(answer));
+/**
+ * Prompt for the refresh token without ever echoing it.
+ *
+ * Readline only ever writes to a sink. On a TTY it runs in terminal mode,
+ * which also turns off the terminal's own echo (raw mode). On redirected
+ * stdin terminal mode stays off: readline would otherwise echo the file's
+ * contents whenever stderr happens to be a terminal.
+ */
+export function createStdinReader(
+  input: NodeJS.ReadableStream & { isTTY?: boolean },
+  output: NodeJS.WritableStream,
+): StdinReader {
+  return async () => {
+    const rl: ReadlineInterface = createInterface({
+      input,
+      output: new Writable({ write: (_chunk, _encoding, callback) => callback() }),
+      terminal: input.isTTY === true,
     });
-  } finally {
-    rl.close();
-  }
-};
+    try {
+      output.write("Paste refresh_token and press Enter:\n> ");
+      // A `line` listener rather than rl.question(): Bun does not hand a final
+      // line without a trailing newline to the question callback.
+      const answer = await new Promise<string>((resolve) => {
+        rl.once("line", resolve);
+        // Raw mode routes Ctrl+C to readline, which closes instead of raising SIGINT.
+        rl.once("close", () => resolve(""));
+      });
+      output.write("\n");
+      return answer;
+    } finally {
+      rl.close();
+    }
+  };
+}
+
+const defaultStdinReader: StdinReader = () => createStdinReader(process.stdin, process.stderr)();
 
 export interface AuthCommandOptions {
   readStdin?: StdinReader;
