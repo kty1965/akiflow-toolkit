@@ -244,6 +244,20 @@ export interface Credentials {
   expiresAt: number; // Unix ms
   savedAt: string; // ISO8601
   source: "indexeddb" | "cookie" | "cdp" | "manual";
+  // JWT `sub` of the access token. Absent in auth.json written before account
+  // binding, and for tokens without a `sub`; the next save adopts one.
+  accountId?: string;
+}
+
+// An explicit login is about to replace the stored account with another one.
+export interface AccountSwitch {
+  from: string;
+  to: string;
+}
+
+export interface InteractiveAuthOptions {
+  // Called before the new credentials are saved.
+  onAccountSwitch?: (change: AccountSwitch) => void;
 }
 
 // Auth status

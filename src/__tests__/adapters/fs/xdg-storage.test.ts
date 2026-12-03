@@ -44,6 +44,37 @@ describe("XdgStorage", () => {
       // Then: loaded credentials match the saved ones exactly
       expect(loaded).toEqual(creds);
     });
+
+    test("the bound account id survives a save and load", async () => {
+      // Given/When
+      await storage.saveCredentials({ ...sampleCredentials, accountId: "1001" });
+
+      // Then
+      expect((await storage.loadCredentials())?.accountId).toBe("1001");
+    });
+
+    test("an auth.json written before account binding still loads, with no id", async () => {
+      // Given: the file layout of earlier releases
+      await writeFile(join(tempDir, "auth.json"), JSON.stringify(sampleCredentials), { mode: 0o600 });
+
+      // When
+      const loaded = await storage.loadCredentials();
+
+      // Then
+      expect(loaded).toEqual(sampleCredentials);
+      expect(loaded?.accountId).toBeUndefined();
+    });
+
+    test("clearing removes the bound account id with the credentials", async () => {
+      // Given
+      await storage.saveCredentials({ ...sampleCredentials, accountId: "1001" });
+
+      // When
+      await storage.clearCredentials();
+
+      // Then
+      expect(await storage.loadCredentials()).toBeNull();
+    });
   });
 
   describe("atomic save", () => {

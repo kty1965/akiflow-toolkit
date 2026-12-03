@@ -8,14 +8,16 @@ import { createInterface, type Interface as ReadlineInterface } from "node:readl
 import { Writable } from "node:stream";
 import { ValidationError } from "@core/errors/index.ts";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
-import type { AuthStatus, Credentials } from "@core/types.ts";
+import type { AuthStatus, Credentials, InteractiveAuthOptions } from "@core/types.ts";
+import { sanitizeForTerminal } from "@core/utils/sanitize-text.ts";
 import { defineCommand } from "citty";
 import { handleCliError } from "../app.ts";
 
 export interface AuthServiceApi {
   authenticate(): Promise<Credentials>;
-  authenticateInteractive(): Promise<Credentials>;
-  setManualToken(refreshToken: string): Promise<Credentials>;
+  authenticateInteractive(options?: InteractiveAuthOptions): Promise<Credentials>;
+  reauthenticateInteractive(options?: InteractiveAuthOptions): Promise<Credentials>;
+  setManualToken(refreshToken: string, options?: InteractiveAuthOptions): Promise<Credentials>;
   getStatus(): Promise<AuthStatus>;
   logout(): Promise<void>;
 }
@@ -32,6 +34,7 @@ export interface CliWriter {
 export type StdinReader = () => Promise<string>;
 
 const AUTH_SUBCOMMAND_NAMES = new Set(["status", "logout", "refresh"]);
+const MAX_SHOWN_ACCOUNT_ID_LENGTH = 64;
 
 /**
  * Prompt for the refresh token without ever echoing it.
@@ -81,7 +84,7 @@ export function createAuthCommand(components: AuthCommandComponents, options: Au
 
   const autoCmd = async () => {
     try {
-      const creds = await components.authService.authenticateInteractive();
+      const creds = await components.authService.authenticateInteractive(announceAccountSwitch(stdout));
       printAuthSuccess(stdout, creds);
     } catch (err) {
       handleCliError(err, components.logger);
@@ -92,7 +95,7 @@ export function createAuthCommand(components: AuthCommandComponents, options: Au
     try {
       const raw = (await readStdin()).trim();
       if (!raw) throw new ValidationError("refresh_token input was empty", "refresh_token");
-      const creds = await components.authService.setManualToken(raw);
+      const creds = await components.authService.setManualToken(raw, announceAccountSwitch(stdout));
       printAuthSuccess(stdout, creds);
     } catch (err) {
       handleCliError(err, components.logger);
@@ -155,12 +158,25 @@ export async function refreshCommand(
   logger: LoggerPort,
 ): Promise<void> {
   try {
-    await authService.logout();
-    const creds = await authService.authenticateInteractive();
+    const creds = await authService.reauthenticateInteractive(announceAccountSwitch(stdout));
     printAuthSuccess(stdout, creds);
   } catch (err) {
     handleCliError(err, logger);
   }
+}
+
+function announceAccountSwitch(stdout: CliWriter): InteractiveAuthOptions {
+  return {
+    onAccountSwitch: ({ from, to }) => {
+      stdout.write(`Switching Akiflow account: ${showAccountId(from)} -> ${showAccountId(to)}.\n`);
+    },
+  };
+}
+
+// The id comes from an unverified JWT when a browser handed over no refresh token.
+function showAccountId(id: string): string {
+  const safe = sanitizeForTerminal(id);
+  return safe.length > MAX_SHOWN_ACCOUNT_ID_LENGTH ? `${safe.slice(0, MAX_SHOWN_ACCOUNT_ID_LENGTH)}…` : safe;
 }
 
 function printAuthSuccess(stdout: CliWriter, creds: Credentials): void {

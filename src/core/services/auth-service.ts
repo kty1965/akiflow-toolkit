@@ -8,10 +8,26 @@ import { AuthExpiredError, AuthSourceMissingError, NetworkError } from "../error
 import type { BrowserDataPort } from "../ports/browser-data-port.ts";
 import type { LoggerPort } from "../ports/logger-port.ts";
 import type { StoragePort } from "../ports/storage-port.ts";
-import type { AuthStatus, Credentials, ExtractedToken, TokenRefreshResponse } from "../types.ts";
+import type {
+  AuthStatus,
+  Credentials,
+  ExtractedToken,
+  InteractiveAuthOptions,
+  TokenRefreshResponse,
+} from "../types.ts";
 
 const FALLBACK_TTL_MS = 30 * 60 * 1000;
 export const PROACTIVE_REFRESH_SKEW_MS = 2 * 60 * 1000;
+const MAX_ACCOUNT_ID_LENGTH = 128;
+
+// Browser readers pick tokens out of stores that other people can write to,
+// so a headless caller must never let one move af to another account. Only an
+// explicit login by the user may switch accounts.
+type AccountPolicy =
+  | { mode: "headless" }
+  | ({ mode: "interactive"; previousAccountId?: string } & InteractiveAuthOptions);
+
+const HEADLESS: AccountPolicy = { mode: "headless" };
 
 export interface AuthServiceDeps {
   storage: StoragePort;
@@ -38,6 +54,10 @@ export class AuthService {
   }
 
   async authenticate(): Promise<Credentials> {
+    return this.resolveCredentials(HEADLESS);
+  }
+
+  private async resolveCredentials(policy: AccountPolicy): Promise<Credentials> {
     const stored = await this.deps.storage.loadCredentials();
     if (stored && !this.isExpiringSoon(stored)) return stored;
 
@@ -55,7 +75,13 @@ export class AuthService {
       try {
         const extracted = await reader.extract();
         if (extracted) {
-          const creds = await this.tokensToCredentials(extracted, stored);
+          const creds = this.bindAccount(
+            await this.tokensToCredentials(extracted, stored),
+            boundAccountId(stored, policy),
+            policy,
+            reader.constructor.name,
+          );
+          if (!creds) continue;
           await this.deps.storage.saveCredentials(creds);
           return creds;
         }
@@ -80,9 +106,23 @@ export class AuthService {
    * (ADR-0003 Tier 3b) when all other sources are exhausted. Only safe to call
    * from explicit interactive terminal entrypoints — never from `withAuth()`.
    */
-  async authenticateInteractive(): Promise<Credentials> {
+  async authenticateInteractive(options: InteractiveAuthOptions = {}): Promise<Credentials> {
+    return this.loginInteractive({ mode: "interactive", ...options });
+  }
+
+  /**
+   * `af auth refresh`: drop the stored credentials and log in again. The
+   * account that was logged out stays the reference for the switch notice.
+   */
+  async reauthenticateInteractive(options: InteractiveAuthOptions = {}): Promise<Credentials> {
+    const previous = await this.deps.storage.loadCredentials();
+    await this.logout();
+    return this.loginInteractive({ mode: "interactive", ...options, previousAccountId: previous?.accountId });
+  }
+
+  private async loginInteractive(policy: AccountPolicy): Promise<Credentials> {
     try {
-      return await this.authenticate();
+      return await this.resolveCredentials(policy);
     } catch (err) {
       if (!(err instanceof AuthSourceMissingError)) throw err;
       if (!this.deps.cdpLogin) throw err;
@@ -96,7 +136,14 @@ export class AuthService {
       }
       if (!extracted) throw err;
 
-      const creds = await this.tokensToCredentials(extracted, null, "cdp");
+      const stored = await this.deps.storage.loadCredentials();
+      const creds = this.bindAccount(
+        await this.tokensToCredentials(extracted, null, "cdp"),
+        boundAccountId(stored, policy),
+        policy,
+        "cdp",
+      );
+      if (!creds) throw err;
       await this.deps.storage.saveCredentials(creds);
       return creds;
     }
@@ -200,6 +247,7 @@ export class AuthService {
       refreshToken: refreshed.refresh_token ?? onDisk.refreshToken,
       expiresAt: Date.now() + refreshed.expires_in * 1000,
       savedAt: new Date().toISOString(),
+      accountId: onDisk.accountId ?? accountIdFromAccessToken(refreshed.access_token),
     };
     await this.deps.storage.saveCredentials(newCreds);
     return newCreds;
@@ -219,7 +267,13 @@ export class AuthService {
       try {
         const extracted = await reader.extract();
         if (!extracted) continue;
-        const newCreds = await this.tokensToCredentials(extracted, stored);
+        const newCreds = this.bindAccount(
+          await this.tokensToCredentials(extracted, stored),
+          stored?.accountId,
+          HEADLESS,
+          reader.constructor.name,
+        );
+        if (!newCreds) continue;
         await this.deps.storage.saveCredentials(newCreds);
         return newCreds;
       } catch (err) {
@@ -232,17 +286,24 @@ export class AuthService {
     return null;
   }
 
-  async setManualToken(refreshToken: string): Promise<Credentials> {
+  async setManualToken(refreshToken: string, options: InteractiveAuthOptions = {}): Promise<Credentials> {
     const refreshed = await this.deps.refreshAccessToken(refreshToken);
-    const clientId = await this.resolveClientId();
-    const creds: Credentials = {
-      accessToken: refreshed.access_token,
-      refreshToken: refreshed.refresh_token ?? refreshToken,
-      clientId,
-      expiresAt: Date.now() + refreshed.expires_in * 1000,
-      savedAt: new Date().toISOString(),
-      source: "manual",
-    };
+    const stored = await this.deps.storage.loadCredentials();
+    const policy: AccountPolicy = { mode: "interactive", ...options };
+    const creds = this.bindAccount(
+      {
+        accessToken: refreshed.access_token,
+        refreshToken: refreshed.refresh_token ?? refreshToken,
+        clientId: this.deps.clientId ?? stored?.clientId ?? crypto.randomUUID(),
+        expiresAt: Date.now() + refreshed.expires_in * 1000,
+        savedAt: new Date().toISOString(),
+        source: "manual",
+      },
+      boundAccountId(stored, policy),
+      policy,
+      "manual",
+    );
+    if (!creds) throw new AuthSourceMissingError("manual token was refused");
     await this.deps.storage.saveCredentials(creds);
     return creds;
   }
@@ -268,6 +329,29 @@ export class AuthService {
 
   async logout(): Promise<void> {
     await this.deps.storage.clearCredentials();
+  }
+
+  // Headless callers get null for any token not proven to be the bound
+  // account, one without a `sub` included, and must keep what is stored.
+  private bindAccount(
+    creds: Credentials,
+    boundId: string | undefined,
+    policy: AccountPolicy,
+    origin: string,
+  ): Credentials | null {
+    const accountId = accountIdFromAccessToken(creds.accessToken);
+    if (boundId === undefined || accountId === boundId) return { ...creds, accountId };
+
+    if (policy.mode === "headless") {
+      this.deps.logger.warn(
+        "[auth] refused a token for another Akiflow account; kept the stored credentials. Run 'af auth refresh' to switch accounts.",
+        { origin, storedAccountId: boundId, tokenAccountId: accountId ?? null },
+      );
+      return null;
+    }
+
+    if (accountId !== undefined) policy.onAccountSwitch?.({ from: boundId, to: accountId });
+    return { ...creds, accountId };
   }
 
   private isExpired(creds: Credentials): boolean {
@@ -312,29 +396,35 @@ export class AuthService {
       source,
     };
   }
-
-  private async resolveClientId(): Promise<string> {
-    if (this.deps.clientId) return this.deps.clientId;
-    const existing = await this.deps.storage.loadCredentials();
-    if (existing?.clientId) return existing.clientId;
-    return crypto.randomUUID();
-  }
 }
 
 function isUnauthorized(err: unknown): err is NetworkError {
   return err instanceof NetworkError && err.status === 401;
 }
 
+function boundAccountId(stored: Credentials | null, policy: AccountPolicy): string | undefined {
+  return stored?.accountId ?? (policy.mode === "interactive" ? policy.previousAccountId : undefined);
+}
+
+function accountIdFromAccessToken(token: string): string | undefined {
+  const sub = decodeJwtPayload(token)?.sub;
+  const id = typeof sub === "number" && Number.isSafeInteger(sub) ? String(sub) : sub;
+  return typeof id === "string" && id.length > 0 && id.length <= MAX_ACCOUNT_ID_LENGTH ? id : undefined;
+}
+
 function decodeJwtExp(token: string): number | null {
+  const exp = decodeJwtPayload(token)?.exp;
+  return typeof exp === "number" ? exp * 1000 : null;
+}
+
+function decodeJwtPayload(token: string): Record<string, unknown> | null {
   const parts = token.split(".");
   if (parts.length !== 3) return null;
   try {
     const padded = parts[1].replace(/-/g, "+").replace(/_/g, "/");
     const padLen = (4 - (padded.length % 4)) % 4;
-    const json = atob(padded + "=".repeat(padLen));
-    const payload = JSON.parse(json) as { exp?: number };
-    if (typeof payload.exp !== "number") return null;
-    return payload.exp * 1000;
+    const payload: unknown = JSON.parse(atob(padded + "=".repeat(padLen)));
+    return typeof payload === "object" && payload !== null ? (payload as Record<string, unknown>) : null;
   } catch {
     return null;
   }

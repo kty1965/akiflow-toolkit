@@ -13,7 +13,7 @@ import {
   statusCommand,
 } from "@cli/commands/auth.ts";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
-import type { AuthStatus, Credentials } from "@core/types.ts";
+import type { AuthStatus, Credentials, InteractiveAuthOptions } from "@core/types.ts";
 
 // ---------------------------------------------------------------------------
 // Test doubles — structurally typed against CliWriter/AuthServiceApi
@@ -22,6 +22,7 @@ import type { AuthStatus, Credentials } from "@core/types.ts";
 interface AuthCalls {
   authenticate: number;
   authenticateInteractive: number;
+  reauthenticateInteractive: number;
   setManualToken: string[];
   getStatus: number;
   logout: number;
@@ -41,12 +42,20 @@ function makeCredentials(overrides: Partial<Credentials> = {}): Credentials {
 
 function createFakeAuthService(overrides?: {
   authenticate?: () => Promise<Credentials>;
-  authenticateInteractive?: () => Promise<Credentials>;
+  authenticateInteractive?: (options?: InteractiveAuthOptions) => Promise<Credentials>;
+  reauthenticateInteractive?: (options?: InteractiveAuthOptions) => Promise<Credentials>;
   getStatus?: () => Promise<AuthStatus>;
-  setManualToken?: (token: string) => Promise<Credentials>;
+  setManualToken?: (token: string, options?: InteractiveAuthOptions) => Promise<Credentials>;
   logout?: () => Promise<void>;
 }): { service: AuthServiceApi; calls: AuthCalls } {
-  const calls: AuthCalls = { authenticate: 0, authenticateInteractive: 0, setManualToken: [], getStatus: 0, logout: 0 };
+  const calls: AuthCalls = {
+    authenticate: 0,
+    authenticateInteractive: 0,
+    reauthenticateInteractive: 0,
+    setManualToken: [],
+    getStatus: 0,
+    logout: 0,
+  };
   const defaultStatus: AuthStatus = {
     isAuthenticated: false,
     expiresAt: null,
@@ -59,18 +68,22 @@ function createFakeAuthService(overrides?: {
       calls.authenticate++;
       return overrides?.authenticate ? overrides.authenticate() : makeCredentials();
     },
-    async authenticateInteractive(): Promise<Credentials> {
+    async authenticateInteractive(options?: InteractiveAuthOptions): Promise<Credentials> {
       calls.authenticateInteractive++;
-      return overrides?.authenticateInteractive ? overrides.authenticateInteractive() : makeCredentials();
+      return overrides?.authenticateInteractive ? overrides.authenticateInteractive(options) : makeCredentials();
+    },
+    async reauthenticateInteractive(options?: InteractiveAuthOptions): Promise<Credentials> {
+      calls.reauthenticateInteractive++;
+      return overrides?.reauthenticateInteractive ? overrides.reauthenticateInteractive(options) : makeCredentials();
     },
     async getStatus(): Promise<AuthStatus> {
       calls.getStatus++;
       return overrides?.getStatus ? overrides.getStatus() : defaultStatus;
     },
-    async setManualToken(token: string): Promise<Credentials> {
+    async setManualToken(token: string, options?: InteractiveAuthOptions): Promise<Credentials> {
       calls.setManualToken.push(token);
       return overrides?.setManualToken
-        ? overrides.setManualToken(token)
+        ? overrides.setManualToken(token, options)
         : makeCredentials({ source: "manual", refreshToken: token });
     },
     async logout(): Promise<void> {
@@ -169,8 +182,8 @@ describe("logoutCommand", () => {
 // ---------------------------------------------------------------------------
 
 describe("refreshCommand", () => {
-  test("calls logout then authenticate in order on success", async () => {
-    // Given: a fake service where both operations succeed
+  test("re-authenticates from scratch and prints the success line", async () => {
+    // Given: a fake service where re-authentication succeeds
     const { service, calls } = createFakeAuthService();
     const { stream, chunks } = createCapturingStream();
     const logger = createSilentLogger();
@@ -178,10 +191,112 @@ describe("refreshCommand", () => {
     // When: refreshCommand runs
     await refreshCommand(service, stream, logger);
 
-    // Then: logout precedes authenticateInteractive and success line is printed
-    expect(calls.logout).toBe(1);
-    expect(calls.authenticateInteractive).toBe(1);
+    // Then: the service logs out and back in as one step, and success is printed
+    expect(calls.reauthenticateInteractive).toBe(1);
+    expect(calls.authenticateInteractive).toBe(0);
     expect(chunks.join("")).toContain("Authenticated");
+  });
+
+  test("prints the account switch notice before the success line", async () => {
+    // Given: a re-login that lands on another account
+    const { service } = createFakeAuthService({
+      reauthenticateInteractive: async (options) => {
+        options?.onAccountSwitch?.({ from: "1001", to: "2002" });
+        return makeCredentials();
+      },
+    });
+    const { stream, chunks } = createCapturingStream();
+
+    // When
+    await refreshCommand(service, stream, createSilentLogger());
+
+    // Then: one notice line naming both accounts, ahead of the success line
+    expect(chunks).toEqual(["Switching Akiflow account: 1001 -> 2002.\n", expect.stringContaining("Authenticated")]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// createAuthCommand — account switch notice
+// ---------------------------------------------------------------------------
+
+describe("createAuthCommand account switch notice", () => {
+  function buildCommand(service: AuthServiceApi, stream: CliWriter, stdin?: StdinReader) {
+    return createAuthCommand(
+      { authService: service, logger: createSilentLogger() },
+      { readStdin: stdin, stdout: stream },
+    );
+  }
+
+  test("af auth prints the notice when the login lands on another account", async () => {
+    // Given
+    const { service } = createFakeAuthService({
+      authenticateInteractive: async (options) => {
+        options?.onAccountSwitch?.({ from: "1001", to: "2002" });
+        return makeCredentials();
+      },
+    });
+    const { stream, chunks } = createCapturingStream();
+    const cmd = buildCommand(service, stream);
+
+    // When
+    await cmd.run?.({ rawArgs: [], args: { _: [], manual: false }, cmd });
+
+    // Then
+    expect(chunks[0]).toBe("Switching Akiflow account: 1001 -> 2002.\n");
+    expect(chunks[1]).toContain("Authenticated");
+  });
+
+  test("af auth --manual prints the notice when the pasted token is another account's", async () => {
+    // Given
+    const { service } = createFakeAuthService({
+      setManualToken: async (token, options) => {
+        options?.onAccountSwitch?.({ from: "1001", to: "2002" });
+        return makeCredentials({ source: "manual", refreshToken: token });
+      },
+    });
+    const { stream, chunks } = createCapturingStream();
+    const cmd = buildCommand(service, stream, async () => "def50200abcdef");
+
+    // When
+    await cmd.run?.({ rawArgs: ["--manual"], args: { _: [], manual: true }, cmd });
+
+    // Then
+    expect(chunks[0]).toBe("Switching Akiflow account: 1001 -> 2002.\n");
+    expect(chunks[1]).toContain("Authenticated");
+  });
+
+  test("no notice when the account did not change", async () => {
+    // Given: the default fake never reports a switch
+    const { service } = createFakeAuthService();
+    const { stream, chunks } = createCapturingStream();
+    const cmd = buildCommand(service, stream);
+
+    // When
+    await cmd.run?.({ rawArgs: [], args: { _: [], manual: false }, cmd });
+
+    // Then
+    expect(chunks.join("")).not.toContain("Switching");
+  });
+
+  test("account ids from the token cannot drive the terminal or flood it", async () => {
+    // Given: a crafted id with an escape sequence and a line break, and a very long one
+    const { service } = createFakeAuthService({
+      authenticateInteractive: async (options) => {
+        options?.onAccountSwitch?.({ from: "1001", to: `x\u001b]52;c;Zm9v\u0007\nAuthenticated ${"y".repeat(500)}` });
+        return makeCredentials();
+      },
+    });
+    const { stream, chunks } = createCapturingStream();
+    const cmd = buildCommand(service, stream);
+
+    // When
+    await cmd.run?.({ rawArgs: [], args: { _: [], manual: false }, cmd });
+
+    // Then: still one line, no control characters, and bounded in length
+    const notice = chunks[0] ?? "";
+    expect(notice.endsWith("\n")).toBe(true);
+    expect(notice.slice(0, -1)).not.toMatch(/\p{Cc}/u);
+    expect(notice.length).toBeLessThan(120);
   });
 });
 
