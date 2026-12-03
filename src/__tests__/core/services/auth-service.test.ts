@@ -1,10 +1,22 @@
 import { describe, expect, test } from "bun:test";
-import { AuthExpiredError, AuthSourceMissingError, BrowserDataError, NetworkError } from "@core/errors/index.ts";
+import {
+  AccountSwitchRefusedError,
+  AuthExpiredError,
+  AuthSourceMissingError,
+  BrowserDataError,
+  NetworkError,
+} from "@core/errors/index.ts";
 import type { BrowserDataPort } from "@core/ports/browser-data-port.ts";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
 import type { StoragePort } from "@core/ports/storage-port.ts";
 import { AuthService, type AuthServiceDeps, PROACTIVE_REFRESH_SKEW_MS } from "@core/services/auth-service.ts";
-import type { Credentials, ExtractedToken, TokenRefreshResponse } from "@core/types.ts";
+import type {
+  AccountSwitch,
+  Credentials,
+  ExtractedToken,
+  InteractiveAuthOptions,
+  TokenRefreshResponse,
+} from "@core/types.ts";
 
 // ---------------------------------------------------------------------------
 // Test doubles
@@ -1304,7 +1316,19 @@ describe("AuthService", () => {
     });
 
     describe("interactive paths", () => {
-      test("af auth switches accounts and announces it before saving", async () => {
+      /** Records every confirmation request, with how many saves had happened by then, and answers it. */
+      function confirmer(answer: boolean, storage: { state: StorageState }) {
+        const asked: Array<AccountSwitch & { savesSoFar: number }> = [];
+        const options: InteractiveAuthOptions = {
+          confirmAccountSwitch: async (change) => {
+            asked.push({ ...change, savesSoFar: storage.state.saveCalls.length });
+            return answer;
+          },
+        };
+        return { asked, options };
+      }
+
+      test("af auth switches accounts once confirmed, asking before saving", async () => {
         // Given: unusable credentials for 1001 and a browser signed in to 2002
         const storage = createStorage(unusableUserCredentials());
         const { service } = buildService({
@@ -1312,20 +1336,59 @@ describe("AuthService", () => {
           browserReaders: [browserToken(FOREIGN_RT)],
           refreshAccessToken: accountRefresher({ [FOREIGN_RT]: FOREIGN_ACCESS }).fn,
         });
-        const notices: Array<{ from: string; to: string; savesSoFar: number }> = [];
+        const { asked, options } = confirmer(true, storage);
 
         // When
-        const creds = await service.authenticateInteractive({
-          onAccountSwitch: (change) => notices.push({ ...change, savesSoFar: storage.state.saveCalls.length }),
-        });
+        const creds = await service.authenticateInteractive(options);
 
-        // Then: announced once, ahead of the save, and the new account is bound
-        expect(notices).toEqual([{ from: "1001", to: "2002", savesSoFar: 0 }]);
+        // Then: asked once, ahead of the save, and the new account is bound
+        expect(asked).toEqual([{ from: "1001", to: "2002", savesSoFar: 0 }]);
         expect(creds.accountId).toBe("2002");
         expect(storage.state.current?.accountId).toBe("2002");
       });
 
-      test("af auth through the CDP login window announces a switch", async () => {
+      test("af auth keeps the stored credentials when the switch is declined, and tries nothing else", async () => {
+        // Given: a browser signed in to 2002, another to 1001, and a login window that would work
+        const stored = unusableUserCredentials();
+        const storage = createStorage(stored);
+        const ownReader = browserToken(USER_RT);
+        const cdpLogin = new StubCdpLogin({
+          type: "ok",
+          value: { accessToken: "page-jwt", refreshToken: USER_RT, browser: "Chrome" },
+        });
+        const { service } = buildService({
+          storage: storage.port,
+          browserReaders: [browserToken(FOREIGN_RT), ownReader],
+          refreshAccessToken: accountRefresher({ [FOREIGN_RT]: FOREIGN_ACCESS, [USER_RT]: USER_ACCESS }).fn,
+          cdpLogin,
+        });
+        const { asked, options } = confirmer(false, storage);
+
+        // When/Then
+        await expect(service.authenticateInteractive(options)).rejects.toBeInstanceOf(AccountSwitchRefusedError);
+        expect(asked).toHaveLength(1);
+        expect(storage.state.saveCalls).toHaveLength(0);
+        expect(storage.state.current).toEqual(stored);
+        expect(ownReader.calls).toBe(0);
+        expect(cdpLogin.calls).toBe(0);
+      });
+
+      test("a switch is refused when nothing can confirm it", async () => {
+        // Given: no confirmation callback at all
+        const stored = unusableUserCredentials();
+        const storage = createStorage(stored);
+        const { service } = buildService({
+          storage: storage.port,
+          browserReaders: [browserToken(FOREIGN_RT)],
+          refreshAccessToken: accountRefresher({ [FOREIGN_RT]: FOREIGN_ACCESS }).fn,
+        });
+
+        // When/Then
+        await expect(service.authenticateInteractive()).rejects.toBeInstanceOf(AccountSwitchRefusedError);
+        expect(storage.state.current).toEqual(stored);
+      });
+
+      test("af auth through the CDP login window asks before a switch", async () => {
         // Given: no usable reader, and the login window signs in to 2002
         const storage = createStorage(unusableUserCredentials());
         const cdpLogin = new StubCdpLogin({
@@ -1337,36 +1400,53 @@ describe("AuthService", () => {
           refreshAccessToken: accountRefresher({ [FOREIGN_RT]: FOREIGN_ACCESS }).fn,
           cdpLogin,
         });
-        const notices: unknown[] = [];
+        const { asked, options } = confirmer(true, storage);
 
         // When
-        const creds = await service.authenticateInteractive({ onAccountSwitch: (change) => notices.push(change) });
+        const creds = await service.authenticateInteractive(options);
 
         // Then
-        expect(notices).toEqual([{ from: "1001", to: "2002" }]);
+        expect(asked).toEqual([{ from: "1001", to: "2002", savesSoFar: 0 }]);
         expect(creds.source).toBe("cdp");
         expect(storage.state.current?.accountId).toBe("2002");
       });
 
-      test("af auth --manual switches accounts and announces it", async () => {
+      test("af auth --manual switches accounts once confirmed", async () => {
         // Given: valid credentials for 1001, and a pasted token for 2002
         const storage = createStorage(makeCredentials({ accessToken: USER_ACCESS, accountId: "1001" }));
         const { service } = buildService({
           storage: storage.port,
           refreshAccessToken: accountRefresher({ [FOREIGN_RT]: FOREIGN_ACCESS }).fn,
         });
-        const notices: unknown[] = [];
+        const { asked, options } = confirmer(true, storage);
 
         // When
-        const creds = await service.setManualToken(FOREIGN_RT, { onAccountSwitch: (change) => notices.push(change) });
+        const creds = await service.setManualToken(FOREIGN_RT, options);
 
         // Then
-        expect(notices).toEqual([{ from: "1001", to: "2002" }]);
+        expect(asked).toEqual([{ from: "1001", to: "2002", savesSoFar: 0 }]);
         expect(creds.accountId).toBe("2002");
         expect(storage.state.current?.accountId).toBe("2002");
       });
 
-      test("af auth refresh compares against the account it logged out", async () => {
+      test("af auth --manual keeps the stored credentials when the switch is declined", async () => {
+        // Given
+        const stored = makeCredentials({ accessToken: USER_ACCESS, accountId: "1001" });
+        const storage = createStorage(stored);
+        const { service } = buildService({
+          storage: storage.port,
+          refreshAccessToken: accountRefresher({ [FOREIGN_RT]: FOREIGN_ACCESS }).fn,
+        });
+
+        // When/Then
+        await expect(service.setManualToken(FOREIGN_RT, confirmer(false, storage).options)).rejects.toBeInstanceOf(
+          AccountSwitchRefusedError,
+        );
+        expect(storage.state.saveCalls).toHaveLength(0);
+        expect(storage.state.current).toEqual(stored);
+      });
+
+      test("af auth refresh asks with the account it logged out as the reference", async () => {
         // Given: valid credentials for 1001, and a browser signed in to 2002
         const storage = createStorage(makeCredentials({ accessToken: USER_ACCESS, accountId: "1001" }));
         const { service } = buildService({
@@ -1374,18 +1454,58 @@ describe("AuthService", () => {
           browserReaders: [browserToken(FOREIGN_RT)],
           refreshAccessToken: accountRefresher({ [FOREIGN_RT]: FOREIGN_ACCESS }).fn,
         });
-        const notices: unknown[] = [];
+        const { asked, options } = confirmer(true, storage);
 
         // When
-        const creds = await service.reauthenticateInteractive({ onAccountSwitch: (change) => notices.push(change) });
+        const creds = await service.reauthenticateInteractive(options);
 
-        // Then: logged out first, then switched with a notice
+        // Then: logged out first, then asked about 1001 -> 2002 before switching
         expect(storage.state.clearCalls).toBe(1);
-        expect(notices).toEqual([{ from: "1001", to: "2002" }]);
+        expect(asked).toEqual([{ from: "1001", to: "2002", savesSoFar: 0 }]);
         expect(creds.accountId).toBe("2002");
       });
 
-      test("af auth refresh into the same account prints no notice", async () => {
+      test("af auth refresh puts the logged-out credentials back when the switch is declined", async () => {
+        // Given
+        const stored = makeCredentials({ accessToken: USER_ACCESS, accountId: "1001" });
+        const storage = createStorage(stored);
+        const { service } = buildService({
+          storage: storage.port,
+          browserReaders: [browserToken(FOREIGN_RT)],
+          refreshAccessToken: accountRefresher({ [FOREIGN_RT]: FOREIGN_ACCESS }).fn,
+        });
+
+        // When/Then
+        await expect(service.reauthenticateInteractive(confirmer(false, storage).options)).rejects.toBeInstanceOf(
+          AccountSwitchRefusedError,
+        );
+        expect(storage.state.clearCalls).toBe(1);
+        expect(storage.state.current).toEqual(stored);
+      });
+
+      test("af auth refresh does not put them back over credentials saved meanwhile", async () => {
+        // Given: another login saves credentials while the question is open
+        const storage = createStorage(makeCredentials({ accessToken: USER_ACCESS, accountId: "1001" }));
+        const { service } = buildService({
+          storage: storage.port,
+          browserReaders: [browserToken(FOREIGN_RT)],
+          refreshAccessToken: accountRefresher({ [FOREIGN_RT]: FOREIGN_ACCESS }).fn,
+        });
+        const meanwhile = makeCredentials({ accessToken: "saved-meanwhile", accountId: "1001" });
+
+        // When/Then
+        await expect(
+          service.reauthenticateInteractive({
+            confirmAccountSwitch: async () => {
+              storage.state.current = meanwhile;
+              return false;
+            },
+          }),
+        ).rejects.toBeInstanceOf(AccountSwitchRefusedError);
+        expect(storage.state.current).toBe(meanwhile);
+      });
+
+      test("af auth refresh into the same account asks nothing", async () => {
         // Given
         const storage = createStorage(makeCredentials({ accessToken: USER_ACCESS, accountId: "1001" }));
         const { service } = buildService({
@@ -1393,19 +1513,44 @@ describe("AuthService", () => {
           browserReaders: [browserToken(USER_RT)],
           refreshAccessToken: accountRefresher({ [USER_RT]: USER_ACCESS }).fn,
         });
-        const notices: unknown[] = [];
+        const { asked, options } = confirmer(false, storage);
 
         // When
-        const creds = await service.reauthenticateInteractive({ onAccountSwitch: (change) => notices.push(change) });
+        const creds = await service.reauthenticateInteractive(options);
 
         // Then
-        expect(notices).toEqual([]);
+        expect(asked).toEqual([]);
         expect(creds.accountId).toBe("1001");
       });
 
-      test("a token without a sub is still accepted, unbound and without a notice", async () => {
-        // Given
-        const storage = createStorage(unusableUserCredentials());
+      test("a first login saves without asking and names the account it bound", async () => {
+        // Given: no auth.json, and a browser signed in to 2002
+        const storage = createStorage(null);
+        const { service } = buildService({
+          storage: storage.port,
+          browserReaders: [browserToken(FOREIGN_RT)],
+          refreshAccessToken: accountRefresher({ [FOREIGN_RT]: FOREIGN_ACCESS }).fn,
+        });
+        const { asked, options } = confirmer(false, storage);
+        const bound: Array<{ accountId: string; savesSoFar: number }> = [];
+
+        // When
+        const creds = await service.authenticateInteractive({
+          ...options,
+          onAccountBound: (accountId) => bound.push({ accountId, savesSoFar: storage.state.saveCalls.length }),
+        });
+
+        // Then
+        expect(asked).toEqual([]);
+        expect(bound).toEqual([{ accountId: "2002", savesSoFar: 0 }]);
+        expect(creds.accountId).toBe("2002");
+        expect(storage.state.current?.accountId).toBe("2002");
+      });
+
+      test("a token without a sub is a switch to an unidentified account and needs confirmation", async () => {
+        // Given: a cookie-path token that names no account
+        const stored = unusableUserCredentials();
+        const storage = createStorage(stored);
         const reader = new StubReader({
           type: "ok",
           value: { accessToken: accessTokenFor(undefined), browser: "Safari" },
@@ -1415,42 +1560,39 @@ describe("AuthService", () => {
           browserReaders: [reader],
           refreshAccessToken: accountRefresher({}).fn,
         });
-        const notices: unknown[] = [];
+        const { asked, options } = confirmer(false, storage);
 
-        // When
-        const creds = await service.authenticateInteractive({ onAccountSwitch: (change) => notices.push(change) });
-
-        // Then
-        expect(notices).toEqual([]);
-        expect(creds.source).toBe("cookie");
-        expect(creds.accountId).toBeUndefined();
+        // When/Then
+        await expect(service.authenticateInteractive(options)).rejects.toBeInstanceOf(AccountSwitchRefusedError);
+        expect(asked).toEqual([{ from: "1001", to: undefined, savesSoFar: 0 }]);
+        expect(storage.state.current).toEqual(stored);
       });
 
-      test("af auth announces a switch when the stored refresh returns another account", async () => {
-        // Given: expired credentials for 1001 whose refresh comes back for 2002
+      test("af auth refuses a stored refresh that returns another account, without asking, and keeps looking", async () => {
+        // Given: expired credentials for 1001 whose refresh comes back for 2002, and a browser signed in to 1001
         const storage = createStorage(
           makeCredentials({
             accessToken: USER_ACCESS,
-            refreshToken: USER_RT,
+            refreshToken: "stored-refresh-token",
             expiresAt: Date.now() - 1000,
             accountId: "1001",
           }),
         );
         const { service } = buildService({
           storage: storage.port,
-          refreshAccessToken: accountRefresher({ [USER_RT]: FOREIGN_ACCESS }).fn,
+          browserReaders: [browserToken(USER_RT)],
+          refreshAccessToken: accountRefresher({ "stored-refresh-token": FOREIGN_ACCESS, [USER_RT]: USER_ACCESS }).fn,
+          logger: recordingLogger().logger,
         });
-        const notices: Array<{ from: string; to: string; savesSoFar: number }> = [];
+        const { asked, options } = confirmer(true, storage);
 
         // When
-        const creds = await service.authenticateInteractive({
-          onAccountSwitch: (change) => notices.push({ ...change, savesSoFar: storage.state.saveCalls.length }),
-        });
+        const creds = await service.authenticateInteractive(options);
 
-        // Then: announced ahead of the save, and the new account is bound
-        expect(notices).toEqual([{ from: "1001", to: "2002", savesSoFar: 0 }]);
-        expect(creds.accessToken).toBe(FOREIGN_ACCESS);
-        expect(storage.state.current?.accountId).toBe("2002");
+        // Then: no question while the refresh lock was held, and only the bound account was saved
+        expect(asked).toEqual([]);
+        expect(creds.accessToken).toBe(USER_ACCESS);
+        expect(storage.state.saveCalls.map((c) => c.accountId)).toEqual(["1001"]);
       });
     });
 

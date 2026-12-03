@@ -39,6 +39,13 @@ export class AuthSourceMissingError extends AuthError {
   override readonly hint = "브라우저에서 Akiflow에 로그인 후 'af auth'를 실행하세요.";
 }
 
+export class AccountSwitchRefusedError extends AuthError {
+  override readonly code = "AUTH_SWITCH_REFUSED";
+  override readonly userMessage = "Akiflow 계정을 전환하지 않았습니다. 저장된 인증 정보는 그대로입니다.";
+  override readonly hint =
+    "계정을 바꾸려면 터미널에서 다시 실행해 y로 답하거나, 스크립트에서는 --switch-account를 붙이세요.";
+}
+
 // --- Network / API errors ---
 
 export class NetworkError extends AkiflowError {
