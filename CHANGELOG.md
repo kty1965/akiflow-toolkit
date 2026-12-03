@@ -1,3 +1,15 @@
+# [1.10.0](https://github.com/kty1965/akiflow-toolkit/compare/v1.9.0...v1.10.0) (2026-12-03)
+
+
+### Bug Fixes
+
+* **cli:** show the macos background item as akiflow-mcp ([211af87](https://github.com/kty1965/akiflow-toolkit/commit/211af8758d826de8dcdb8a0037ff2ed952f73e5e))
+
+
+### Features
+
+* **cli:** add af service to run the http mcp server ([8b030d0](https://github.com/kty1965/akiflow-toolkit/commit/8b030d033345303596bc0e3d74dc954158ebd43d))
+
 # [1.9.0](https://github.com/kty1965/akiflow-toolkit/compare/v1.8.2...v1.9.0) (2026-11-30)
 
 
