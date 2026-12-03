@@ -26,6 +26,7 @@ export function buildCli(components: AppComponents) {
       cache: () => import("./commands/cache.ts").then((m) => m.createCacheCommand(components)),
       setup: () => import("./commands/setup.ts").then((m) => m.createSetupCommand(components)),
       service: () => import("./commands/service.ts").then((m) => m.createServiceCommand(components)),
+      mcp: () => import("./commands/mcp.ts").then((m) => m.createMcpCommand(components)),
       project: () => import("./commands/project.ts").then((m) => m.createProjectCommand(components)),
       cal: () => import("./commands/cal.ts").then((m) => m.createCalCommand(components)),
       block: () => import("./commands/block.ts").then((m) => m.createBlockCommand(components)),

@@ -2,22 +2,29 @@
 // af setup — register the akiflow MCP server in AI editor configs (TASK-17)
 // Subcommands: `af setup claude-code|cursor|claude-desktop`
 // `af setup claude-code --http` points Claude Code at the shared HTTP server
-// (kept running by `af service install`).
+// (kept running by `af service install`) with `af mcp auth-header` as its
+// headersHelper, so the config holds no token (ADR-0022).
 // Read, merge, atomic-write to preserve existing user config.
 // ---------------------------------------------------------------------------
 
 import { chmod, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
 import { ValidationError } from "@core/errors/index.ts";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
 import type { AuthStatus } from "@core/types.ts";
 import { MCP_HTTP_DEFAULT_HOST, MCP_HTTP_PATH, resolveMcpHttpPort } from "@mcp/http-server.ts";
-import { readOrCreateHttpToken } from "@mcp/http-token.ts";
 import { defineCommand } from "citty";
 import { handleCliError } from "../app.ts";
-import { probeMcpServer, type ServerProbe } from "./service.ts";
+import {
+  defaultServiceRuntime,
+  probeMcpServer,
+  quoteShellArg,
+  resolveAfProgram,
+  type ServerProbe,
+  type ServiceRuntime,
+} from "./service.ts";
 
 export type SetupTargetName = "claude-code" | "cursor" | "claude-desktop";
 
@@ -49,6 +56,7 @@ export interface SetupCommandOptions {
   home?: string;
   platform?: NodeJS.Platform;
   probe?: ServerProbe;
+  runtime?: ServiceRuntime;
 }
 
 export interface AkiflowStdioEntry {
@@ -62,32 +70,72 @@ export interface AkiflowHttpEntry {
   readonly headers: Readonly<{ Authorization: string }>;
 }
 
-export type AkiflowMcpEntry = AkiflowStdioEntry | AkiflowHttpEntry;
+export interface AkiflowHttpHelperEntry {
+  readonly type: "http";
+  readonly url: string;
+  readonly headersHelper: string;
+}
+
+export type AkiflowMcpEntry = AkiflowStdioEntry | AkiflowHttpEntry | AkiflowHttpHelperEntry;
 
 export const AKIFLOW_MCP_ENTRY: AkiflowStdioEntry = Object.freeze({
   command: "af",
   args: Object.freeze(["--mcp"]),
 });
 
-export function buildHttpEntry(token: string, port: number = resolveMcpHttpPort()): AkiflowHttpEntry {
-  return {
-    type: "http",
-    url: `http://${MCP_HTTP_DEFAULT_HOST}:${port}${MCP_HTTP_PATH}`,
-    headers: { Authorization: `Bearer ${token}` },
-  };
+function httpUrl(port: number): string {
+  return `http://${MCP_HTTP_DEFAULT_HOST}:${port}${MCP_HTTP_PATH}`;
 }
 
-function isHttpEntry(entry: AkiflowMcpEntry): entry is AkiflowHttpEntry {
+export function buildHttpEntry(token: string, port: number = resolveMcpHttpPort()): AkiflowHttpEntry {
+  return { type: "http", url: httpUrl(port), headers: { Authorization: `Bearer ${token}` } };
+}
+
+export function buildHttpHelperEntry(
+  headersHelper: string,
+  port: number = resolveMcpHttpPort(),
+): AkiflowHttpHelperEntry {
+  return { type: "http", url: httpUrl(port), headersHelper };
+}
+
+// Claude Code's environment need not match the shell that ran setup (an IDE or
+// GUI launch skips the shell profile), so pin the dir whose token the server
+// uses, and run af the way the service does so a bunfig.toml or .env in the
+// helper's working directory is never loaded. `env` keeps the assignment valid
+// in shells without the POSIX `VAR=value cmd` form.
+export function buildAuthHelperCommand(rt: ServiceRuntime, configDir: string): string {
+  return ["/usr/bin/env", `AF_CONFIG_DIR=${resolve(configDir)}`, ...resolveAfProgram(rt, ["mcp", "auth-header"])]
+    .map(quoteShellArg)
+    .join(" ");
+}
+
+function isHttpEntry(entry: AkiflowMcpEntry): entry is AkiflowHttpEntry | AkiflowHttpHelperEntry {
   return "type" in entry && entry.type === "http";
 }
 
+function isHelperEntry(entry: AkiflowMcpEntry): entry is AkiflowHttpHelperEntry {
+  return "headersHelper" in entry;
+}
+
 function toConfigEntry(entry: AkiflowMcpEntry): Record<string, unknown> {
+  if (isHelperEntry(entry)) return { type: entry.type, url: entry.url, headersHelper: entry.headersHelper };
   if (isHttpEntry(entry)) return { type: entry.type, url: entry.url, headers: { ...entry.headers } };
   return { command: entry.command, args: [...entry.args] };
 }
 
 export function describeEntry(entry: AkiflowMcpEntry): string {
+  if (isHelperEntry(entry)) return `http ${entry.url} (headersHelper: af mcp auth-header)`;
   return isHttpEntry(entry) ? `http ${entry.url}` : `${entry.command} ${entry.args.join(" ")}`;
+}
+
+function sendsStaticAuthorization(entry: unknown): boolean {
+  if (typeof entry !== "object" || entry === null) return false;
+  const headers = (entry as Record<string, unknown>).headers;
+  return (
+    typeof headers === "object" &&
+    headers !== null &&
+    Object.keys(headers).some((name) => name.toLowerCase() === "authorization")
+  );
 }
 
 export interface ResolveTargetContext {
@@ -182,9 +230,9 @@ export async function registerMcpServer(
 
   parsed.mcpServers = { ...existingServers, akiflow: toConfigEntry(entry) };
 
-  // The http entry embeds the bearer token, so never leave it group/world readable.
+  // A static-header entry embeds the bearer token, so never leave it group/world readable.
   const mode = await existingMode(configPath);
-  await atomicWriteJson(configPath, parsed, isHttpEntry(entry) ? mode & 0o700 : mode);
+  await atomicWriteJson(configPath, parsed, sendsStaticAuthorization(entry) ? mode & 0o700 : mode);
   return {
     state: existingAkiflow === undefined ? "added" : "updated",
     existing: existingAkiflow,
@@ -192,7 +240,8 @@ export async function registerMcpServer(
 }
 
 // The prompt lands in terminals and agent transcripts: show header and env entries
-// (the bearer token, or any secret a user added) by name only.
+// (the bearer token, or any secret a user added) by name only. A hand-written
+// headersHelper may inline a secret too, so its command is hidden as well.
 function redactEntry(entry: unknown): unknown {
   if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return entry;
   const redacted: Record<string, unknown> = { ...(entry as Record<string, unknown>) };
@@ -202,12 +251,17 @@ function redactEntry(entry: unknown): unknown {
       redacted[key] = Object.fromEntries(Object.keys(values).map((name) => [name, "<redacted>"]));
     }
   }
+  if (typeof redacted.headersHelper === "string") redacted.headersHelper = "<redacted>";
   return redacted;
 }
 
 function isSameEntry(a: unknown, b: AkiflowMcpEntry): boolean {
   if (typeof a !== "object" || a === null || Array.isArray(a)) return false;
   const obj = a as Record<string, unknown>;
+  if (isHelperEntry(b)) {
+    // A leftover static header would keep sending the token, so it never counts as the same entry.
+    return obj.type === b.type && obj.url === b.url && obj.headersHelper === b.headersHelper && !("headers" in obj);
+  }
   if (isHttpEntry(b)) {
     const headers = obj.headers as Record<string, unknown> | undefined;
     return obj.type === b.type && obj.url === b.url && headers?.Authorization === b.headers.Authorization;
@@ -285,6 +339,11 @@ export async function runSetupTarget(
   stdout.write(`  ${isHttpEntry(entry) ? "Server" : "Command"}: ${describeEntry(entry)}\n`);
   await printAuthStatus(components, stdout);
   await printHttpServerHint(entry, stdout, probe);
+  if (isHelperEntry(entry) && sendsStaticAuthorization(result.existing)) {
+    stdout.write(
+      "\nThe replaced entry sent the token itself. If another account could have held the port, run 'af service rotate-token'.\n",
+    );
+  }
   stdout.write(`\nNext: restart ${target.displayName} to pick up the new server.\n`);
 }
 
@@ -327,7 +386,11 @@ export function createSetupCommand(components: SetupCommandComponents, options: 
   const run = async (name: SetupTargetName, http = false) => {
     try {
       const target = resolveSetupTarget(name, { home, platform });
-      const entry = http ? buildHttpEntry(await readOrCreateHttpToken(components.config.configDir)) : undefined;
+      const entry = http
+        ? buildHttpHelperEntry(
+            buildAuthHelperCommand(options.runtime ?? defaultServiceRuntime(), components.config.configDir),
+          )
+        : undefined;
       await runSetupTarget(target, components, stdout, confirm, entry, probe);
     } catch (err) {
       handleCliError(err, components.logger);

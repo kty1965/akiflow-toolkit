@@ -156,7 +156,7 @@ server — one auth keep-alive, one token refresh — across all sessions, run t
 #    (127.0.0.1:7823/mcp; override with AF_MCP_HTTP_PORT)
 af service install
 
-# 2. Point Claude Code at it (writes { type: "http", url, headers } to ~/.claude.json)
+# 2. Point Claude Code at it (writes { type: "http", url, headersHelper } to ~/.claude.json)
 af setup claude-code --http
 ```
 
@@ -167,7 +167,9 @@ their own stdio server until you restart them.
 |---------|--------------|
 | `af service status` | Installed? Running? Does the URL answer? |
 | `af service restart` | Restart after upgrading `af` (clients reconnect on their own) |
+| `af service rotate-token` | Generate a new server token and restart the service. Claude Code needs nothing; clients that carry the token as a static header need the new one |
 | `af service uninstall` | Stop and remove the service. Run `af setup claude-code` to go back to stdio |
+| `af mcp auth-header` | The headersHelper Claude Code runs when it connects (see below). Run it yourself to check that the server verifies |
 
 Logs: `~/Library/Logs/akiflow-mcp.log` (macOS), `journalctl --user -u akiflow-mcp.service -f` (Linux).
 The service runs `af` with absolute paths and a pinned `AF_CONFIG_DIR`, since launchd and systemd
@@ -178,13 +180,28 @@ appears under System Settings → General → Login Items. That is this server: 
 through `~/Library/Application Support/akiflow-toolkit/akiflow-mcp`, a small script that runs
 `bun af --mcp --http`. Turning it off there stops the server from starting at login.
 
-Requests must carry `Authorization: Bearer <token>`. The token is generated on first start
-at `~/.config/akiflow/mcp-http-token` (mode 0600) and copied into the Claude Code config by
-`setup --http`.
+Requests must carry `Authorization: Bearer ...`. The server token is generated on first start at
+`~/.config/akiflow/mcp-http-token` (mode 0600). `setup --http` does not copy it into the Claude Code
+config: it registers `af mcp auth-header` as Claude Code's [`headersHelper`](https://code.claude.com/docs/en/mcp),
+which Claude Code runs on every connect and reconnect, and again after a 401. The helper:
 
-The server listens on a fixed loopback port. On a machine shared by several user accounts, another
-account could take port 7823 before the service starts and receive the token that Claude Code sends,
-so use stdio (`af setup claude-code`) there.
+1. Refuses any URL whose host is not literally `127.0.0.1` (`localhost` included).
+2. Sends the server a random nonce and expects an HMAC that only a holder of the token can compute.
+   Without a correct answer within 3 seconds it fails and prints nothing.
+3. Only then prints a 10-minute credential derived from the token (`Bearer v1.<expiry>.<HMAC>`).
+   Once it expires the server answers 401 and Claude Code runs the helper again.
+
+Older versions of `setup --http` put the token itself in `headers`; running it again switches the
+entry to the headersHelper. After upgrading, run `af service restart` first: a server from before the
+upgrade has no challenge endpoint, so the connection would fail.
+
+The server listens on a fixed loopback port, so on a machine shared by several user accounts another
+account could take port 7823 before the service starts. Claude Code only sends a short-lived credential
+to a server that passed the check above, so the connection fails and the token stays put. Clients
+without headersHelper, such as Cursor and Claude Desktop, send the token as a static header and can
+still hand it over: on shared hosts use stdio (`af setup cursor`, `af setup claude-desktop`) for them.
+If the token may have leaked, replace it with `af service rotate-token`. The design is recorded in
+[ADR-0022](./docs/adr/ADR-0022-http-server-identity.md).
 
 To manage the unit by hand on Linux instead, install the bundled systemd user unit:
 
@@ -215,7 +232,7 @@ Commands you will reach for when running the shared HTTP server.
 | Keep it running after logout (Linux) | `loginctl enable-linger $USER` |
 
 - **With a local binary, redeploying means rebuilding it.** If you followed [Local binary registration](#local-binary-registration), the unit runs `~/.local/bin/af` → `dist/af-<platform>` (a compiled binary). `bun run build` only rewrites `dist/index.js`, so the server never sees it. After building, confirm with something like `af ls --help` showing the new options.
-- **File locations**: credentials live in `~/.config/akiflow/auth.json`, the HTTP Bearer token in `~/.config/akiflow/mcp-http-token`. Deleting the token file makes the next start generate a new one, so run `af setup claude-code --http` again.
+- **File locations**: credentials live in `~/.config/akiflow/auth.json`, the HTTP server token in `~/.config/akiflow/mcp-http-token`. To replace the token, run `af service rotate-token` rather than deleting the file. Claude Code set up with the headersHelper needs no new setup.
 - **Log level**: the service sets `LOG_LEVEL=info` so the startup line reaches the log. To debug, change it to `debug` in the unit (`Environment=LOG_LEVEL=debug`, then `daemon-reload`) or in the macOS plist, and restart. Running `af service install` again writes `info` back.
 - **CLI auth and browser login are separate.** Re-running `af auth` does not log in any other browser session (for example, a browser automation tool).
 

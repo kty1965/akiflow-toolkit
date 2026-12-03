@@ -156,7 +156,7 @@ af setup claude-code
 #    (127.0.0.1:7823/mcp, 포트는 AF_MCP_HTTP_PORT 로 변경)
 af service install
 
-# 2. Claude Code 가 이 서버를 보게 설정 (~/.claude.json 에 { type: "http", url, headers } 기록)
+# 2. Claude Code 가 이 서버를 보게 설정 (~/.claude.json 에 { type: "http", url, headersHelper } 기록)
 af setup claude-code --http
 ```
 
@@ -167,7 +167,9 @@ af setup claude-code --http
 |------|---------|
 | `af service status` | 설치됐는지, 실행 중인지, URL 이 응답하는지 확인 |
 | `af service restart` | `af` 업그레이드 후 재시작 (클라이언트는 알아서 다시 붙음) |
+| `af service rotate-token` | 서버 토큰을 새로 만들고 서비스 재시작. Claude Code 는 그대로 두면 되고, 토큰을 고정 헤더로 넣은 클라이언트만 새 토큰으로 바꿉니다 |
 | `af service uninstall` | 서비스 중지·제거. stdio 로 돌아가려면 `af setup claude-code` 실행 |
+| `af mcp auth-header` | Claude Code 가 연결할 때 실행하는 headersHelper (아래 참고). 직접 실행하면 서버 확인이 되는지 볼 수 있습니다 |
 
 로그: `~/Library/Logs/akiflow-mcp.log` (macOS), `journalctl --user -u akiflow-mcp.service -f` (Linux).
 launchd 와 systemd 는 셸 프로필(mise/asdf `PATH`, `XDG_CONFIG_HOME`)을 읽지 않으므로, 서비스는 `af` 를
@@ -178,12 +180,27 @@ macOS 에서는 설치할 때 **akiflow-mcp** 이름으로 "백그라운드 항�
 `~/Library/Application Support/akiflow-toolkit/akiflow-mcp` 라는 작은 스크립트로 `bun af --mcp --http` 를
 실행합니다. 그 화면에서 끄면 로그인 시 서버가 뜨지 않습니다.
 
-요청에는 `Authorization: Bearer <token>` 이 필요합니다. 토큰은 첫 실행 때
-`~/.config/akiflow/mcp-http-token` (권한 0600)에 생성되고, `setup --http` 가 Claude Code 설정에 복사합니다.
+요청에는 `Authorization: Bearer ...` 가 필요합니다. 서버 토큰은 첫 실행 때
+`~/.config/akiflow/mcp-http-token` (권한 0600)에 생성됩니다. `setup --http` 는 이 토큰을 Claude Code 설정에
+복사하지 않고, Claude Code 의 [`headersHelper`](https://code.claude.com/docs/en/mcp)로 `af mcp auth-header` 를
+등록합니다. Claude Code 는 연결·재연결할 때마다, 그리고 401 을 받으면 이 명령을 실행합니다. 명령은 이렇게 동작합니다.
 
-서버는 고정된 loopback 포트에서 받습니다. 여러 사용자 계정이 함께 쓰는 머신에서는 다른 계정이 서비스보다
-먼저 7823 포트를 잡고 Claude Code 가 보내는 토큰을 받아 갈 수 있으므로, 그런 곳에서는 stdio
-(`af setup claude-code`)를 쓰세요.
+1. URL 의 호스트가 정확히 `127.0.0.1` 이 아니면(`localhost` 포함) 거부합니다.
+2. 서버에 임의 nonce 를 보내고, 토큰을 가진 서버만 만들 수 있는 HMAC 으로 답하게 합니다. 3초 안에 맞는 답이 없으면
+   아무것도 출력하지 않고 실패합니다.
+3. 답이 맞을 때만 토큰에서 파생한 10분짜리 자격 증명(`Bearer v1.<만료시각>.<HMAC>`)을 출력합니다. 만료되면 서버가
+   401 로 답하고, Claude Code 가 명령을 다시 실행해 새로 받습니다.
+
+이전 버전의 `setup --http` 는 토큰을 `headers` 에 그대로 넣었습니다. 다시 실행하면 headersHelper 로 바뀝니다.
+업그레이드했다면 먼저 `af service restart` 로 서버를 새 버전으로 띄운 뒤 실행하세요. 이전 서버에는 확인용
+엔드포인트가 없어 연결이 실패합니다.
+
+서버는 고정된 loopback 포트에서 받으므로, 여러 사용자 계정이 함께 쓰는 머신에서는 다른 계정이 서비스보다 먼저
+7823 포트를 잡을 수 있습니다. Claude Code 는 위 확인을 통과한 서버에만 짧게 유효한 자격 증명을 보내므로 이 경우
+연결이 실패할 뿐 토큰이 새지 않습니다. 반면 Cursor·Claude Desktop 처럼 headersHelper 가 없어 토큰을 고정 헤더로
+보내는 클라이언트는 여전히 토큰을 넘겨줄 수 있으니, 공유 머신에서는 그런 클라이언트에 stdio
+(`af setup cursor`, `af setup claude-desktop`)를 쓰세요. 토큰이 새어 나갔을 수 있다면 `af service rotate-token` 으로
+바꿉니다. 설계 근거는 [ADR-0022](./docs/adr/ADR-0022-http-server-identity.md)에 있습니다.
 
 Linux 에서 unit 을 직접 관리하려면 함께 들어 있는 systemd user unit 을 설치합니다.
 
@@ -214,7 +231,7 @@ user 서비스는 로그아웃하면 멈춥니다. 계속 띄우려면 lingering
 | 로그아웃 후에도 유지 (Linux) | `loginctl enable-linger $USER` |
 
 - **로컬 바이너리로 돌린다면 재배포는 바이너리를 다시 빌드해야 합니다.** [로컬 바이너리 등록](#로컬-바이너리-등록)을 따랐다면 unit 은 `~/.local/bin/af` → `dist/af-<platform>` (compiled binary)를 실행합니다. `bun run build` 는 `dist/index.js` 만 바꾸므로 서버에 반영되지 않습니다. 빌드 후 `af ls --help` 처럼 새 옵션이 보이는지로 확인하세요.
-- **파일 위치**: 인증 정보는 `~/.config/akiflow/auth.json`, HTTP Bearer 토큰은 `~/.config/akiflow/mcp-http-token` 입니다. 토큰 파일을 지우면 다음 시작 때 새로 만들어지므로 `af setup claude-code --http` 를 다시 실행해야 합니다.
+- **파일 위치**: 인증 정보는 `~/.config/akiflow/auth.json`, HTTP 서버 토큰은 `~/.config/akiflow/mcp-http-token` 입니다. 토큰을 바꿀 때는 파일을 지우지 말고 `af service rotate-token` 을 쓰세요. headersHelper 로 설정한 Claude Code 는 다시 설정할 필요가 없습니다.
 - **로그 레벨**: 서비스는 `LOG_LEVEL=info` 로 시작 줄을 로그에 남깁니다. 디버깅할 때는 unit(`Environment=LOG_LEVEL=debug` 후 `daemon-reload`)이나 macOS plist 에서 `debug` 로 바꾸고 재시작합니다. `af service install` 을 다시 실행하면 `info` 로 돌아갑니다.
 - **CLI 인증과 브라우저 로그인은 별개입니다.** `af auth` 로 다시 인증해도 다른 브라우저 세션(예: 브라우저 자동화 도구)이 로그인되지는 않습니다.
 

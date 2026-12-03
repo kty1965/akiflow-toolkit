@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // af service — keep the shared HTTP MCP server (af --mcp --http) running as a
 // user service: a launchd agent on macOS, a systemd user unit on Linux.
-// Subcommands: `af service install|uninstall|restart|status`
+// Subcommands: `af service install|uninstall|restart|status|rotate-token`
 // ---------------------------------------------------------------------------
 
 import { realpathSync } from "node:fs";
@@ -10,7 +10,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
 import { MCP_HTTP_DEFAULT_HOST, MCP_HTTP_PATH, resolveMcpHttpPort } from "@mcp/http-server.ts";
-import { readOrCreateHttpToken } from "@mcp/http-token.ts";
+import { httpTokenPath, readOrCreateHttpToken, rotateHttpToken } from "@mcp/http-token.ts";
 import { defineCommand } from "citty";
 import { handleCliError } from "../app.ts";
 
@@ -97,16 +97,22 @@ const POLL_INTERVAL_MS = 200;
 // working directory; the shebang in src/index.ts passes the same flags for direct runs.
 export const BUN_RUN_FLAGS: readonly string[] = ["--no-env-file", "--config=/dev/null"];
 
-export function resolveServiceProgram(rt: ServiceRuntime): string[] {
+// The absolute command line that runs this af with `args`, for launchers that do
+// not load the user's shell profile.
+export function resolveAfProgram(rt: ServiceRuntime, args: readonly string[]): string[] {
   const entry = rt.argv[1];
   // A `bun build --compile` binary embeds its entry under /$bunfs/ and runs as itself.
-  if (!entry || entry.startsWith("/$bunfs/")) return [rt.execPath, "--mcp", "--http"];
+  if (!entry || entry.startsWith("/$bunfs/")) return [rt.execPath, ...args];
   // Services start without the user's shell, so a mise shim cannot resolve a tool
   // version there. A PATH hit like mise's bun/latest still beats execPath, which
   // pins the exact bun version and breaks once that version is uninstalled.
   const found = rt.which("bun");
   const bun = found && !found.includes("/shims/") ? found : rt.execPath;
-  return [bun, ...BUN_RUN_FLAGS, stableScriptPath(rt, resolve(rt.cwd, entry)), "--mcp", "--http"];
+  return [bun, ...BUN_RUN_FLAGS, stableScriptPath(rt, resolve(rt.cwd, entry)), ...args];
+}
+
+export function resolveServiceProgram(rt: ServiceRuntime): string[] {
+  return resolveAfProgram(rt, ["--mcp", "--http"]);
 }
 
 // Bun reports the script by its resolved path, so an af started through mise's
@@ -141,7 +147,7 @@ function escapeXml(value: string): string {
     .replace(/'/g, "&apos;");
 }
 
-function quoteShellArg(value: string): string {
+export function quoteShellArg(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
@@ -383,6 +389,20 @@ export async function restartService(ctx: ServiceContext): Promise<void> {
   stdout.write(`✓ Restarted ${backend.kind}: ${spec.url} (${up ? "reachable" : "not reachable yet"})\n`);
 }
 
+export async function rotateServiceToken(ctx: ServiceContext): Promise<void> {
+  const { backend, stdout } = ctx;
+  await rotateHttpToken(ctx.configDir);
+  stdout.write(`✓ Wrote a new MCP HTTP token to ${httpTokenPath(ctx.configDir)}\n`);
+  if (await fileExists(backend.unitPath)) {
+    await restartService(ctx);
+  } else {
+    stdout.write("The service is not installed: restart any 'af --mcp --http' you started yourself.\n");
+  }
+  stdout.write(
+    "Claude Code via headersHelper needs no change; clients that send the token as a static header (Cursor, Claude Desktop, a pre-headersHelper 'af setup claude-code --http' entry) need the new one.\n",
+  );
+}
+
 export async function serviceStatus(ctx: ServiceContext): Promise<void> {
   const { backend, probe, stdout } = ctx;
   const spec = buildServiceSpec(ctx.runtime, ctx.configDir, ctx.env);
@@ -406,7 +426,7 @@ const defaultRunner: CommandRunner = async (cmd) => {
   return { code, stdout, stderr };
 };
 
-const defaultRuntime = (): ServiceRuntime => ({
+export const defaultServiceRuntime = (): ServiceRuntime => ({
   execPath: process.execPath,
   argv: process.argv,
   cwd: process.cwd(),
@@ -435,7 +455,7 @@ export function createServiceCommand(components: ServiceCommandComponents, optio
       configDir: components.config.configDir,
       stdout: options.stdout ?? process.stdout,
       env,
-      runtime: options.runtime ?? defaultRuntime(),
+      runtime: options.runtime ?? defaultServiceRuntime(),
       backend,
       probe: options.probe ?? probeMcpServer,
       sleep: options.sleep ?? ((ms) => Bun.sleep(ms)),
@@ -472,6 +492,10 @@ export function createServiceCommand(components: ServiceCommandComponents, optio
       status: defineCommand({
         meta: { name: "status", description: "Show whether the service is installed, running and reachable" },
         run: action(serviceStatus),
+      }),
+      "rotate-token": defineCommand({
+        meta: { name: "rotate-token", description: "Replace the HTTP server's token and restart the service" },
+        run: action(rotateServiceToken),
       }),
     },
   });

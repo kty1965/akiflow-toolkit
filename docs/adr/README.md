@@ -1,8 +1,8 @@
 ---
 title: "Architecture Decision Records (ADR) — Akiflow Unified CLI + MCP"
 createdAt: 2026-04-15T18:00:00+09:00
-updatedAt: 2026-04-15T18:00:00+09:00
-version: "1.0.0"
+updatedAt: 2026-12-03T16:46:42+09:00
+version: "1.1.0"
 type: artifact
 status: accepted
 tags:
@@ -62,6 +62,7 @@ tags:
 | [ADR-0009](./ADR-0009-logging-strategy.md) | 로깅 전략 | accepted | stdout 보호 + 구조화 + 마스킹 | TASK-14, 15, 16, 09~13 |
 | [ADR-0010](./ADR-0010-cqrs-partial-adoption.md) | CQRS 부분 적용 | accepted | Read/Write 서비스 분리 | TASK-07, 08, 10, 15 |
 | [ADR-0012](./ADR-0012-configuration-layered.md) | 설정 관리 | accepted | 계층적 env + XDG 파일 | TASK-03, 08, 18, 22 |
+| [ADR-0022](./ADR-0022-http-server-identity.md) | HTTP MCP 서버 신원 확인 | accepted | headersHelper 챌린지 + 단기 파생 Bearer | 공유 머신의 7823 포트 선점 대응 |
 
 ### Tier 3: 세부 설계
 
@@ -95,6 +96,7 @@ flowchart TB
         ADR9[ADR-0009<br/>Logging]
         ADR10[ADR-0010<br/>CQRS]
         ADR12[ADR-0012<br/>Configuration]
+        ADR22[ADR-0022<br/>HTTP server identity]
     end
 
     subgraph Tier3["Tier 3: 세부 설계"]
@@ -124,6 +126,8 @@ flowchart TB
     ADR10 --> ADR13
     ADR10 --> ADR14
     ADR12 --> ADR13
+    ADR2 -.-> ADR22
+    ADR12 -.-> ADR22
     ADR11 --> ADR15
     ADR6 --> ADR15
 ```
@@ -141,6 +145,7 @@ flowchart TB
 - **ADR-0010 → ADR-0013**: CQRS의 Read 경로가 캐시 전략의 주요 클라이언트
 - **ADR-0010 → ADR-0014**: Command의 pending queue가 재시도 패턴 활용
 - **ADR-0006 → ADR-0015**: Hexagonal의 Port 구조가 테스트 mock 전략 근거
+- **ADR-0002, ADR-0012 -.-> ADR-0022**: `af mcp auth-header` 는 CLI 경로로 동작하고, helper 명령이 `AF_CONFIG_DIR` 을 고정해 서버와 같은 토큰 파일을 읽음
 
 ## 4. 정합성 이슈 ↔ ADR 매핑
 

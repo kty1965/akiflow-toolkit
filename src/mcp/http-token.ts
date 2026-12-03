@@ -1,10 +1,11 @@
 // ---------------------------------------------------------------------------
-// Shared secret for the HTTP MCP server. `af --mcp --http` checks it and
-// `af setup claude-code --http` copies it into the client config.
+// Shared secret for the HTTP MCP server. `af --mcp --http` keys its
+// challenge answers and derived bearers with it (ADR-0022); `af mcp
+// auth-header` reads it to verify the server before deriving a bearer.
 // ---------------------------------------------------------------------------
 
-import { randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdir, open, readFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 
 export const MCP_HTTP_TOKEN_FILENAME = "mcp-http-token";
@@ -13,13 +14,21 @@ export function httpTokenPath(configDir: string): string {
   return join(configDir, MCP_HTTP_TOKEN_FILENAME);
 }
 
+function newToken(): string {
+  return randomBytes(32).toString("base64url");
+}
+
+export async function readHttpToken(configDir: string): Promise<string | null> {
+  return readToken(httpTokenPath(configDir));
+}
+
 export async function readOrCreateHttpToken(configDir: string): Promise<string> {
   const path = httpTokenPath(configDir);
   const existing = await readToken(path);
   if (existing) return existing;
 
   await mkdir(configDir, { recursive: true, mode: 0o700 });
-  const token = randomBytes(32).toString("base64url");
+  const token = newToken();
   try {
     const handle = await open(path, "wx", 0o600);
     await handle.writeFile(token);
@@ -33,6 +42,28 @@ export async function readOrCreateHttpToken(configDir: string): Promise<string> 
   }
 }
 
+// Writes the new token next to the old one and renames it into place, so a
+// reader never sees a partial or group-readable file.
+export async function rotateHttpToken(configDir: string): Promise<string> {
+  const path = httpTokenPath(configDir);
+  await mkdir(configDir, { recursive: true, mode: 0o700 });
+  const token = newToken();
+  const tmp = `${path}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    const handle = await open(tmp, "wx", 0o600);
+    try {
+      await handle.writeFile(token);
+    } finally {
+      await handle.close();
+    }
+    await rename(tmp, path);
+  } catch (err) {
+    await rm(tmp, { force: true });
+    throw err;
+  }
+  return token;
+}
+
 async function readToken(path: string): Promise<string | null> {
   try {
     const token = (await readFile(path, "utf-8")).trim();
@@ -41,12 +72,4 @@ async function readToken(path: string): Promise<string | null> {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw err;
   }
-}
-
-export function isAuthorizedRequest(req: Request, token: string): boolean {
-  const header = req.headers.get("authorization");
-  if (!header?.startsWith("Bearer ")) return false;
-  const given = Buffer.from(header.slice("Bearer ".length).trim());
-  const expected = Buffer.from(token);
-  return given.length === expected.length && timingSafeEqual(given, expected);
 }
