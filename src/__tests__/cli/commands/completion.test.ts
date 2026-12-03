@@ -116,6 +116,15 @@ describe("generateCompletionScript", () => {
     }
   });
 
+  test("each shell completes 'af mcp auth-header' and 'af service rotate-token'", () => {
+    for (const shell of ["bash", "zsh", "fish"] as const) {
+      const script = generateCompletionScript(shell);
+      expect(script).toContain("mcp");
+      expect(script).toContain("auth-header");
+      expect(script).toContain("rotate-token");
+    }
+  });
+
   test("unknown shell throws ValidationError (exit code 4)", () => {
     // Given: an unsupported shell name
     // When / Then: generator rejects it with ValidationError

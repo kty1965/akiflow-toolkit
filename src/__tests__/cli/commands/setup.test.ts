@@ -2,9 +2,12 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BUN_RUN_FLAGS, type ServiceRuntime } from "@cli/commands/service.ts";
 import {
   AKIFLOW_MCP_ENTRY,
+  buildAuthHelperCommand,
   buildHttpEntry,
+  buildHttpHelperEntry,
   type CliWriter,
   type ConfirmPrompt,
   createSetupCommand,
@@ -18,6 +21,7 @@ import {
 import { ValidationError } from "@core/errors/index.ts";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
 import type { AuthStatus } from "@core/types.ts";
+import { runCommand } from "citty";
 
 // ---------------------------------------------------------------------------
 // Test doubles
@@ -361,6 +365,260 @@ describe("registerMcpServer — http entry", () => {
     expect(prompt).toContain('"command": "af"');
     expect(prompt).toContain('"AF_TOKEN": "<redacted>"');
     expect(prompt).not.toContain("s3cret");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Claude Code http entry — headersHelper instead of the token (ADR-0022)
+// ---------------------------------------------------------------------------
+
+const BUN = "/opt/mise/installs/bun/latest/bin/bun";
+const AF_SCRIPT = "/opt/af/node_modules/akiflow-toolkit/dist/index.js";
+
+function scriptRuntime(): ServiceRuntime {
+  return {
+    execPath: "/opt/mise/installs/bun/1.4.5/bin/bun",
+    argv: ["/opt/mise/installs/bun/1.4.5/bin/bun", AF_SCRIPT, "setup", "claude-code", "--http"],
+    cwd: "/work",
+    which: (bin) => (bin === "bun" ? BUN : null),
+    realpath: () => null,
+  };
+}
+
+function compiledRuntime(): ServiceRuntime {
+  return {
+    execPath: "/usr/local/bin/af",
+    argv: ["/usr/local/bin/af", "/$bunfs/root/af", "setup"],
+    cwd: "/work",
+    which: () => null,
+    realpath: () => null,
+  };
+}
+
+async function shellWords(command: string): Promise<string[]> {
+  const proc = Bun.spawn(["/bin/sh", "-c", `printf '%s\\n' ${command}`], { stdout: "pipe" });
+  return (await new Response(proc.stdout).text()).trimEnd().split("\n");
+}
+
+describe("buildAuthHelperCommand", () => {
+  test("runs the script with the bun isolation flags and a pinned config dir", () => {
+    // Given/When: the command for a script install
+    const command = buildAuthHelperCommand(scriptRuntime(), "/home/me/.config/akiflow");
+
+    // Then: every word is quoted, the env pins AF_CONFIG_DIR and bun skips cwd config
+    expect(command).toBe(
+      [
+        "'/usr/bin/env'",
+        "'AF_CONFIG_DIR=/home/me/.config/akiflow'",
+        `'${BUN}'`,
+        ...BUN_RUN_FLAGS.map((flag) => `'${flag}'`),
+        `'${AF_SCRIPT}'`,
+        "'mcp'",
+        "'auth-header'",
+      ].join(" "),
+    );
+  });
+
+  test("a compiled binary runs itself", () => {
+    // Given/When
+    const command = buildAuthHelperCommand(compiledRuntime(), "/home/me/.config/akiflow");
+
+    // Then
+    expect(command).toBe(
+      "'/usr/bin/env' 'AF_CONFIG_DIR=/home/me/.config/akiflow' '/usr/local/bin/af' 'mcp' 'auth-header'",
+    );
+  });
+
+  test("the shell gets every argument back intact, quotes and spaces included", async () => {
+    // Given: a config dir no shell would leave alone unquoted
+    const configDir = "/tmp/it's a $HOME `dir`";
+
+    // When: a POSIX shell splits the command
+    const words = await shellWords(buildAuthHelperCommand(compiledRuntime(), configDir));
+
+    // Then: the dir arrives as one literal word
+    expect(words).toEqual(["/usr/bin/env", `AF_CONFIG_DIR=${configDir}`, "/usr/local/bin/af", "mcp", "auth-header"]);
+  });
+
+  test("a relative config dir is pinned as an absolute path", () => {
+    // Given/When: Claude Code runs the helper from ~/.claude, not from here
+    const command = buildAuthHelperCommand(compiledRuntime(), "rel/config");
+
+    // Then
+    expect(command).toContain(`'AF_CONFIG_DIR=${join(process.cwd(), "rel/config")}'`);
+  });
+});
+
+describe("registerMcpServer — headersHelper entry", () => {
+  const HELPER = "'/usr/bin/env' 'AF_CONFIG_DIR=/x' '/usr/local/bin/af' 'mcp' 'auth-header'";
+
+  test("writes type, url and headersHelper, and no headers", async () => {
+    // Given: no config yet
+    const configPath = join(home, ".claude.json");
+
+    // When
+    const result = await registerMcpServer(configPath, buildHttpHelperEntry(HELPER, 7823), rejectingConfirm());
+
+    // Then
+    expect(result.state).toBe("added");
+    const written = JSON.parse(await readFile(configPath, "utf-8"));
+    expect(written.mcpServers.akiflow).toEqual({
+      type: "http",
+      url: "http://127.0.0.1:7823/mcp",
+      headersHelper: HELPER,
+    });
+  });
+
+  test("keeps the file mode, since the entry holds no secret", async () => {
+    // Given: a config with a custom mode
+    const configPath = join(home, ".claude.json");
+    await writeFile(configPath, "{}");
+    await chmod(configPath, 0o640);
+
+    // When
+    await registerMcpServer(configPath, buildHttpHelperEntry(HELPER, 7823), rejectingConfirm());
+
+    // Then
+    expect((await stat(configPath)).mode & 0o777).toBe(0o640);
+  });
+
+  test("a leftover static Authorization header makes the entry differ and is dropped", async () => {
+    // Given: the same helper, but the old token header still in place
+    const configPath = join(home, ".claude.json");
+    const stale = {
+      type: "http",
+      url: "http://127.0.0.1:7823/mcp",
+      headersHelper: HELPER,
+      headers: { Authorization: "Bearer old-secret" },
+    };
+    await writeFile(configPath, JSON.stringify({ mcpServers: { akiflow: stale } }));
+
+    // When
+    const result = await registerMcpServer(configPath, buildHttpHelperEntry(HELPER, 7823), yesConfirm());
+
+    // Then
+    expect(result.state).toBe("updated");
+    const written = await readFile(configPath, "utf-8");
+    expect(JSON.parse(written).mcpServers.akiflow.headers).toBeUndefined();
+    expect(written).not.toContain("old-secret");
+  });
+
+  test("an identical helper entry is 'already' registered", async () => {
+    // Given
+    const configPath = join(home, ".claude.json");
+    await registerMcpServer(configPath, buildHttpHelperEntry(HELPER, 7823), rejectingConfirm());
+
+    // When/Then
+    const again = await registerMcpServer(configPath, buildHttpHelperEntry(HELPER, 7823), rejectingConfirm());
+    expect(again.state).toBe("already");
+  });
+
+  test("the prompt for replacing a static-token entry hides the token", async () => {
+    // Given: the static-header entry an older setup wrote
+    const configPath = join(home, ".claude.json");
+    await registerMcpServer(configPath, buildHttpEntry("old-secret", 7823), rejectingConfirm());
+    let prompt = "";
+
+    // When: switching to the helper and declining
+    await registerMcpServer(configPath, buildHttpHelperEntry(HELPER, 7823), async (message) => {
+      prompt = message;
+      return false;
+    });
+
+    // Then
+    expect(prompt).toContain('"Authorization": "<redacted>"');
+    expect(prompt).toContain("headersHelper");
+    expect(prompt).not.toContain("old-secret");
+  });
+
+  test("the prompt hides a hand-written headersHelper, which may inline a secret", async () => {
+    // Given: a custom helper with a token in its command
+    const configPath = join(home, ".claude.json");
+    const custom = { type: "http", url: "http://127.0.0.1:7823/mcp", headersHelper: "echo inline-s3cret" };
+    await writeFile(configPath, JSON.stringify({ mcpServers: { akiflow: custom } }));
+    let prompt = "";
+
+    // When
+    await registerMcpServer(configPath, buildHttpHelperEntry(HELPER, 7823), async (message) => {
+      prompt = message;
+      return false;
+    });
+
+    // Then
+    expect(prompt).toContain('"headersHelper": "<redacted>"');
+    expect(prompt).not.toContain("inline-s3cret");
+  });
+});
+
+describe("af setup claude-code --http", () => {
+  function setupCommand(stream: CliWriter, runtime: ServiceRuntime, confirm: ConfirmPrompt = rejectingConfirm()) {
+    return createSetupCommand(createComponents(), {
+      home,
+      platform: "darwin",
+      stdout: stream,
+      confirm,
+      probe: async () => false,
+      runtime,
+    });
+  }
+
+  test("writes a headersHelper entry without any token", async () => {
+    // Given: a script install of af
+    const { stream } = createCapturingStream();
+
+    // When
+    await runCommand(setupCommand(stream, scriptRuntime()), { rawArgs: ["claude-code", "--http"] });
+
+    // Then: the helper runs af through bun with the isolation flags and the pinned dir
+    const raw = await readFile(join(home, ".claude.json"), "utf-8");
+    const entry = JSON.parse(raw).mcpServers.akiflow;
+    expect(entry.type).toBe("http");
+    expect(entry.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+    expect(entry.headers).toBeUndefined();
+    expect(entry.headersHelper).toBe(buildAuthHelperCommand(scriptRuntime(), home));
+    for (const flag of BUN_RUN_FLAGS) expect(entry.headersHelper).toContain(`'${flag}'`);
+    expect(entry.headersHelper).toContain(`'AF_CONFIG_DIR=${home}'`);
+    expect(entry.headersHelper).toContain("'mcp' 'auth-header'");
+    expect(raw).not.toContain("Bearer");
+  });
+
+  test("a compiled binary is written as the helper program", async () => {
+    // Given/When
+    const { stream } = createCapturingStream();
+    await runCommand(setupCommand(stream, compiledRuntime()), { rawArgs: ["claude-code", "--http"] });
+
+    // Then
+    const entry = JSON.parse(await readFile(join(home, ".claude.json"), "utf-8")).mcpServers.akiflow;
+    expect(entry.headersHelper).toContain("'/usr/local/bin/af' 'mcp' 'auth-header'");
+    expect(entry.headersHelper).toContain(`'AF_CONFIG_DIR=${home}'`);
+  });
+
+  test("replacing a static-token entry suggests rotating the token", async () => {
+    // Given: the entry an older 'af setup claude-code --http' wrote
+    await registerMcpServer(join(home, ".claude.json"), buildHttpEntry("old-secret"), rejectingConfirm());
+    const { stream, chunks } = createCapturingStream();
+
+    // When
+    await runCommand(setupCommand(stream, compiledRuntime(), yesConfirm()), { rawArgs: ["claude-code", "--http"] });
+
+    // Then
+    const output = chunks.join("");
+    expect(output).toContain("Updated akiflow MCP server");
+    expect(output).toContain("af service rotate-token");
+    expect(output).not.toContain("old-secret");
+  });
+
+  test("stdio setup leaves the token alone and does not suggest rotation", async () => {
+    // Given/When
+    const { stream, chunks } = createCapturingStream();
+    await runCommand(setupCommand(stream, compiledRuntime()), { rawArgs: ["claude-code"] });
+
+    // Then
+    expect(JSON.parse(await readFile(join(home, ".claude.json"), "utf-8")).mcpServers.akiflow).toEqual({
+      command: "af",
+      args: ["--mcp"],
+    });
+    expect(chunks.join("")).not.toContain("rotate-token");
   });
 });
 

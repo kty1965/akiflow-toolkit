@@ -1,0 +1,368 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { composeApp } from "@composition";
+import {
+  createNonce,
+  DERIVED_BEARER_TTL_SECONDS,
+  deriveClientBearer,
+  MCP_AUTH_CHALLENGE_PATH,
+  serverProof,
+} from "@mcp/http-auth.ts";
+import {
+  AuthHeaderError,
+  type ChallengePoster,
+  parseLoopbackServerUrl,
+  requestAuthHeader,
+} from "@mcp/http-auth-client.ts";
+import { createMcpHttpHandler, listenMcpHttp, MCP_HTTP_PATH } from "@mcp/http-server.ts";
+import { readOrCreateHttpToken } from "@mcp/http-token.ts";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
+const ROOT = resolve(import.meta.dir, "../../..");
+const ENTRY = join(ROOT, "src/index.ts");
+
+type BunServer = ReturnType<typeof Bun.serve>;
+
+function serveOnEphemeralPort(fetch: (req: Request) => Response | Promise<Response>): BunServer {
+  return Bun.serve({ hostname: "127.0.0.1", port: 0, fetch });
+}
+
+function mcpUrl(server: BunServer): string {
+  return `http://127.0.0.1:${server.port}${MCP_HTTP_PATH}`;
+}
+
+/** A poster that answers like a genuine server, so only the host check can stop it. */
+function genuinePoster(token: string, calls: URL[]): ChallengePoster {
+  return async (url, body) => {
+    calls.push(url);
+    const { nonce } = JSON.parse(body) as { nonce: string };
+    return { status: 200, body: JSON.stringify({ proof: serverProof(token, nonce) }) };
+  };
+}
+
+describe("HTTP server identity (ADR-0022) end to end", () => {
+  let tempDir: string;
+  let server: BunServer;
+  let url: string;
+  let token: string;
+  const envKeys = ["AF_CONFIG_DIR", "AF_CACHE_DIR", "LOG_LEVEL"];
+  const originalEnv: Record<string, string | undefined> = {};
+
+  beforeAll(async () => {
+    tempDir = mkdtempSync(join(tmpdir(), "af-mcp-auth-"));
+    for (const k of envKeys) originalEnv[k] = process.env[k];
+    process.env.AF_CONFIG_DIR = tempDir;
+    process.env.AF_CACHE_DIR = tempDir;
+    process.env.LOG_LEVEL = "silent";
+
+    token = await readOrCreateHttpToken(tempDir);
+    server = listenMcpHttp({ hostname: "127.0.0.1", port: 0, fetch: createMcpHttpHandler(composeApp(), token) });
+    url = mcpUrl(server);
+  });
+
+  afterAll(async () => {
+    await server.stop(true);
+    rmSync(tempDir, { recursive: true, force: true });
+    for (const k of envKeys) {
+      if (originalEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = originalEnv[k];
+    }
+  });
+
+  async function listToolsWith(authorization: string): Promise<string[]> {
+    const transport = new StreamableHTTPClientTransport(new URL(url), {
+      requestInit: { headers: { Authorization: authorization } },
+    });
+    const client = new Client({ name: "test-client", version: "0.0.0" });
+    await client.connect(transport);
+    try {
+      return (await client.listTools()).tools.map((t) => t.name);
+    } finally {
+      await client.close();
+    }
+  }
+
+  function postMcp(authorization: string): Promise<Response> {
+    return fetch(url, { method: "POST", headers: { Authorization: authorization }, body: "{}" });
+  }
+
+  describe("helper against the real server", () => {
+    test("verifies the server and returns a bearer the server accepts", async () => {
+      // Given: the running server and its token
+      // When: the helper runs against it over the network
+      const header = await requestAuthHeader({ token, url });
+
+      // Then: a short-lived derived bearer, not the token, that opens an MCP session
+      expect(Object.keys(header)).toEqual(["Authorization"]);
+      expect(header.Authorization).toMatch(/^Bearer v1\.\d+\.[A-Za-z0-9_-]{43}$/);
+      expect(header.Authorization).not.toContain(token);
+      expect(await listToolsWith(header.Authorization)).toContain("get_tasks");
+    });
+
+    test("the challenge endpoint needs no credential but /mcp still does", async () => {
+      // Given/When: an unauthenticated challenge and an unauthenticated MCP call
+      const nonce = createNonce();
+      const challenge = await fetch(new URL(MCP_AUTH_CHALLENGE_PATH, url), {
+        method: "POST",
+        body: JSON.stringify({ nonce }),
+      });
+      const mcp = await fetch(url, { method: "POST", body: "{}" });
+
+      // Then: the challenge answers, the MCP endpoint refuses
+      expect(challenge.status).toBe(200);
+      expect(((await challenge.json()) as { proof: string }).proof).toBe(serverProof(token, nonce));
+      expect(mcp.status).toBe(401);
+    });
+  });
+
+  describe("server authentication", () => {
+    test("still accepts the static token for clients without headersHelper", async () => {
+      // Given/When/Then
+      expect(await listToolsWith(`Bearer ${token}`)).toContain("get_tasks");
+    });
+
+    test("rejects an expired derived bearer with 401 so Claude Code re-runs the helper", async () => {
+      // Given: a bearer that expired a second ago
+      const expired = deriveClientBearer(token, Date.now() / 1000 - DERIVED_BEARER_TTL_SECONDS - 1);
+
+      // When/Then
+      const res = await postMcp(`Bearer ${expired}`);
+      expect(res.status).toBe(401);
+      expect(res.headers.get("www-authenticate")).toBe("Bearer");
+    });
+
+    test("rejects a proof from the challenge endpoint used as a bearer", async () => {
+      // Given: a proof anyone can obtain without a credential
+      const nonce = createNonce();
+      const challenge = await fetch(new URL(MCP_AUTH_CHALLENGE_PATH, url), {
+        method: "POST",
+        body: JSON.stringify({ nonce }),
+      });
+      const { proof } = (await challenge.json()) as { proof: string };
+      const expiry = Math.floor(Date.now() / 1000) + 60;
+
+      // When/Then: neither bare nor in the v1 shape is it accepted
+      expect((await postMcp(`Bearer ${proof}`)).status).toBe(401);
+      expect((await postMcp(`Bearer v1.${expiry}.${proof}`)).status).toBe(401);
+    });
+
+    test("rejects a bearer derived from another token", async () => {
+      // Given/When/Then
+      const forged = deriveClientBearer("not-the-token", Date.now() / 1000);
+      expect((await postMcp(`Bearer ${forged}`)).status).toBe(401);
+    });
+  });
+
+  describe("helper refuses servers that cannot prove the token", () => {
+    test("a squatter that answers with a well-formed but wrong proof", async () => {
+      // Given: a server that signs with a key other than our token
+      const squatter = serveOnEphemeralPort(async (req) => {
+        const { nonce } = (await req.json()) as { nonce: string };
+        return Response.json({ proof: serverProof("squatter-key", nonce) });
+      });
+
+      try {
+        // When/Then: the helper refuses and produces no header
+        await expect(requestAuthHeader({ token, url: mcpUrl(squatter) })).rejects.toThrow(/could not prove/);
+      } finally {
+        await squatter.stop(true);
+      }
+    });
+
+    test("a squatter that replays a proof for some other nonce", async () => {
+      // Given: a server replaying one proof it once saw
+      const stale = serverProof(token, createNonce());
+      const squatter = serveOnEphemeralPort(() => Response.json({ proof: stale }));
+
+      try {
+        // When/Then
+        await expect(requestAuthHeader({ token, url: mcpUrl(squatter) })).rejects.toBeInstanceOf(AuthHeaderError);
+      } finally {
+        await squatter.stop(true);
+      }
+    });
+
+    test("a server that redirects the challenge to the real server", async () => {
+      // Given: a squatter that points the helper at the genuine server
+      const redirector = serveOnEphemeralPort(() =>
+        Response.redirect(`http://127.0.0.1:${server.port}${MCP_AUTH_CHALLENGE_PATH}`, 307),
+      );
+
+      try {
+        // When/Then: the redirect is not followed
+        await expect(requestAuthHeader({ token, url: mcpUrl(redirector) })).rejects.toThrow(/HTTP 307/);
+      } finally {
+        await redirector.stop(true);
+      }
+    });
+
+    test("a server without the challenge endpoint points at 'af service restart'", async () => {
+      // Given: an af server started before the upgrade, which 404s unknown paths
+      const outdated = serveOnEphemeralPort(() => new Response("Not Found", { status: 404 }));
+
+      try {
+        // When/Then: the error tells the user how to get the new server running
+        await expect(requestAuthHeader({ token, url: mcpUrl(outdated) })).rejects.toThrow(/af service restart/);
+      } finally {
+        await outdated.stop(true);
+      }
+    });
+
+    test("a server that never answers fails within the timeout", async () => {
+      // Given: a server that holds the request open
+      const hanging = serveOnEphemeralPort(() => new Promise<Response>(() => {}));
+
+      try {
+        // When: the helper runs with a short deadline
+        const started = Date.now();
+        await expect(requestAuthHeader({ token, url: mcpUrl(hanging), timeoutMs: 200 })).rejects.toThrow(
+          /no answer within 200ms/,
+        );
+
+        // Then: it gave up on time
+        expect(Date.now() - started).toBeLessThan(2000);
+      } finally {
+        await hanging.stop(true);
+      }
+    });
+
+    test("nothing listening on the port", async () => {
+      // Given: a port that was just released
+      const gone = serveOnEphemeralPort(() => new Response());
+      const goneUrl = mcpUrl(gone);
+      await gone.stop(true);
+
+      // When/Then
+      await expect(requestAuthHeader({ token, url: goneUrl })).rejects.toThrow(/Could not reach/);
+    });
+  });
+
+  describe("helper refuses URLs that are not literally 127.0.0.1", () => {
+    test("localhost is refused before any request, even when the answer would verify", async () => {
+      // Given: a poster that would hand back a perfect proof
+      const calls: URL[] = [];
+
+      // When/Then: refused on the host name alone
+      await expect(
+        requestAuthHeader({ token, url: `http://localhost:${server.port}/mcp`, post: genuinePoster(token, calls) }),
+      ).rejects.toThrow(/Refusing MCP server URL/);
+      expect(calls).toHaveLength(0);
+    });
+
+    test.each([
+      "http://[::1]:7823/mcp",
+      "http://[::ffff:127.0.0.1]:7823/mcp",
+      "http://0.0.0.0:7823/mcp",
+      "http://127.0.0.2:7823/mcp",
+      "http://10.0.0.1:7823/mcp",
+      "http://example.com/mcp",
+      "https://127.0.0.1:7823/mcp",
+      "not a url",
+    ])("%s is refused without contacting it", async (target) => {
+      // Given: a poster that would succeed if reached
+      const calls: URL[] = [];
+
+      // When/Then
+      await expect(requestAuthHeader({ token, url: target, post: genuinePoster(token, calls) })).rejects.toThrow(
+        /Refusing MCP server URL/,
+      );
+      expect(calls).toHaveLength(0);
+    });
+
+    test("the challenge goes to the same 127.0.0.1 origin as the MCP URL", async () => {
+      // Given: a recording poster
+      const calls: URL[] = [];
+
+      // When: the helper runs against a 127.0.0.1 URL
+      await requestAuthHeader({ token, url: "http://127.0.0.1:65001/some/path", post: genuinePoster(token, calls) });
+
+      // Then: it posted to the challenge path on that origin only
+      expect(calls.map(String)).toEqual([`http://127.0.0.1:65001${MCP_AUTH_CHALLENGE_PATH}`]);
+      expect(parseLoopbackServerUrl("http://127.0.0.1:65001/mcp").origin).toBe("http://127.0.0.1:65001");
+    });
+  });
+
+  describe("af mcp auth-header as a process", () => {
+    async function runHelper(env: Record<string, string>) {
+      const proc = Bun.spawn([process.execPath, "--no-env-file", "--config=/dev/null", ENTRY, "mcp", "auth-header"], {
+        cwd: tempDir,
+        env: { PATH: process.env.PATH ?? "", HOME: tempDir, AF_CONFIG_DIR: tempDir, ...env },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      return { stdout, stderr, code };
+    }
+
+    test("prints exactly one JSON header line on success", { timeout: 15_000 }, async () => {
+      // Given/When: the CLI pointed at the real server, as Claude Code would
+      const { stdout, code } = await runHelper({ CLAUDE_CODE_MCP_SERVER_URL: url });
+
+      // Then: one JSON object of string headers and a zero exit
+      expect(code).toBe(0);
+      expect(stdout.endsWith("\n")).toBe(true);
+      expect(stdout.trimEnd().split("\n")).toHaveLength(1);
+      const header = JSON.parse(stdout) as Record<string, unknown>;
+      expect(Object.keys(header)).toEqual(["Authorization"]);
+      expect((await postMcp(String(header.Authorization))).status).not.toBe(401);
+    });
+
+    test("exits non-zero with an empty stdout when the host is refused", { timeout: 15_000 }, async () => {
+      // Given/When: a localhost URL
+      const { stdout, stderr, code } = await runHelper({
+        CLAUDE_CODE_MCP_SERVER_URL: `http://localhost:${server.port}/mcp`,
+      });
+
+      // Then: failure is reported on stderr only
+      expect(code).not.toBe(0);
+      expect(stdout).toBe("");
+      expect(stderr).toContain("Refusing MCP server URL");
+    });
+
+    test("exits non-zero with an empty stdout when the proof is wrong", { timeout: 15_000 }, async () => {
+      // Given: a squatter with the wrong key
+      const squatter = serveOnEphemeralPort(async (req) => {
+        const { nonce } = (await req.json()) as { nonce: string };
+        return Response.json({ proof: serverProof("squatter-key", nonce) });
+      });
+
+      try {
+        // When
+        const { stdout, stderr, code } = await runHelper({ CLAUDE_CODE_MCP_SERVER_URL: mcpUrl(squatter) });
+
+        // Then
+        expect(code).not.toBe(0);
+        expect(stdout).toBe("");
+        expect(stderr).toContain("could not prove");
+      } finally {
+        await squatter.stop(true);
+      }
+    });
+  });
+
+  describe("port binding", () => {
+    test("a second listener on a held port fails with EADDRINUSE", () => {
+      // Given: the server holds its port
+      // When/Then: binding it again with the production options fails
+      let code: string | undefined;
+      try {
+        const second = listenMcpHttp({
+          hostname: "127.0.0.1",
+          port: server.port as number,
+          fetch: async () => new Response(),
+        });
+        second.stop(true);
+      } catch (err) {
+        code = (err as NodeJS.ErrnoException).code;
+      }
+      expect(code).toBe("EADDRINUSE");
+    });
+  });
+});

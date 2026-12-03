@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -9,6 +9,7 @@ import {
   type CommandResult,
   type CommandRunner,
   createLaunchdBackend,
+  createServiceCommand,
   createSystemdBackend,
   installService,
   LAUNCHER_NAME,
@@ -18,6 +19,7 @@ import {
   resolveServiceBackend,
   resolveServiceProgram,
   restartService,
+  rotateServiceToken,
   SERVICE_LABEL,
   type ServiceBackend,
   type ServiceContext,
@@ -329,6 +331,67 @@ describe("restartService — launchd", () => {
 
     expect(sys.calls).toEqual([`launchctl kickstart -k ${TARGET}`]);
     expect(out.text()).toContain("Restarted");
+  });
+});
+
+describe("rotateServiceToken", () => {
+  const tokenPath = () => join(configDir, "mcp-http-token");
+
+  test("replaces the token with a new 0600 file and restarts the installed job", async () => {
+    // Given: an installed service with its token
+    await installService(launchdContext());
+    const before = await readFile(tokenPath(), "utf-8");
+    sys.calls = [];
+
+    // When
+    await rotateServiceToken(launchdContext());
+
+    // Then: a different owner-only token, no temp file left, and the job restarted
+    const after = await readFile(tokenPath(), "utf-8");
+    expect(after).not.toBe(before);
+    expect(after).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect((await stat(tokenPath())).mode & 0o777).toBe(0o600);
+    expect(await readdir(configDir)).toEqual(["mcp-http-token"]);
+    expect(sys.calls).toEqual([`launchctl kickstart -k ${TARGET}`]);
+    expect(out.text()).toContain("Restarted");
+    expect(out.text()).not.toContain(before);
+    expect(out.text()).not.toContain(after);
+  });
+
+  test("notes that only static-header clients need the new token", async () => {
+    // Given/When
+    await installService(launchdContext());
+    await rotateServiceToken(launchdContext());
+
+    // Then: a single line for the clients that cannot use headersHelper
+    const note = out
+      .text()
+      .split("\n")
+      .filter((line) => line.includes("static header"));
+    expect(note).toHaveLength(1);
+    expect(note[0]).toContain("Claude Code via headersHelper needs no change");
+    expect(note[0]).toContain("Cursor");
+    expect(note[0]).toContain("Claude Desktop");
+  });
+
+  test("without an installed service it still rotates and says to restart a manual server", async () => {
+    // Given: no service, no token yet
+    // When
+    await rotateServiceToken(launchdContext());
+
+    // Then
+    expect((await stat(tokenPath())).mode & 0o777).toBe(0o600);
+    expect(sys.calls.some((c) => c.includes("kickstart"))).toBe(false);
+    expect(out.text()).toContain("not installed");
+    expect(out.text()).toContain("af --mcp --http");
+  });
+
+  test("is wired as 'af service rotate-token'", () => {
+    const cmd = createServiceCommand(
+      { logger: { trace() {}, debug() {}, info() {}, warn() {}, error() {} }, config: { configDir } },
+      { platform: "darwin", home, run: sys.run, probe: sys.probe, runtime: scriptRuntime() },
+    );
+    expect(Object.keys((cmd as { subCommands?: Record<string, unknown> }).subCommands ?? {})).toContain("rotate-token");
   });
 });
 
