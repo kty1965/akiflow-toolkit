@@ -1,3 +1,10 @@
+## [1.10.5](https://github.com/kty1965/akiflow-toolkit/compare/v1.10.4...v1.10.5) (2026-12-03)
+
+
+### Bug Fixes
+
+* **output:** sanitize third-party text ([bbaf3e5](https://github.com/kty1965/akiflow-toolkit/commit/bbaf3e5faece94578190676910af37a39136c4d2))
+
 ## [1.10.4](https://github.com/kty1965/akiflow-toolkit/compare/v1.10.3...v1.10.4) (2026-12-03)
 
 
