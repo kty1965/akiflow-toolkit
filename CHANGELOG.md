@@ -1,3 +1,10 @@
+## [1.10.8](https://github.com/kty1965/akiflow-toolkit/compare/v1.10.7...v1.10.8) (2026-12-03)
+
+
+### Bug Fixes
+
+* **mcp:** verify the http server before claude code sends a credential ([3a83604](https://github.com/kty1965/akiflow-toolkit/commit/3a836044384155195425eb12ecbecb9bdadfa3a0))
+
 ## [1.10.7](https://github.com/kty1965/akiflow-toolkit/compare/v1.10.6...v1.10.7) (2026-12-03)
 
 
