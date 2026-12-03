@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { AkiflowHttpAdapter } from "@adapters/http/akiflow-api.ts";
-import { ApiSchemaError, NetworkError } from "@core/errors/index.ts";
+import { ApiSchemaError, NetworkError, ValidationError } from "@core/errors/index.ts";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
 import type { ApiResponse, Task } from "@core/types.ts";
 
@@ -379,6 +379,7 @@ describe("adapters/http/AkiflowHttpAdapter", () => {
 
       // When: createTimeSlot is called
       const res = await adapter.createTimeSlot("t", {
+        id: "slot-new",
         calendarId: "cal-primary",
         title: "Deep work",
         startDatetime: "2026-04-16T09:00:00+09:00",
@@ -389,6 +390,7 @@ describe("adapters/http/AkiflowHttpAdapter", () => {
       expect(captured.method).toBe("PATCH");
       expect(captured.url).toBe("https://api.akiflow.com/v5/time_slots");
       const sent = JSON.parse(captured.body ?? "[]")[0];
+      expect(sent.id).toBe("slot-new");
       expect(sent.calendar_id).toBe("cal-primary");
       expect(sent.title).toBe("Deep work");
       expect(res.data[0]?.title).toBe("Deep work");
@@ -522,6 +524,126 @@ describe("adapters/http/AkiflowHttpAdapter", () => {
 
       // Then: v3 endpoint
       expect(capturedUrl).toBe("https://api.akiflow.com/v3/calendars");
+    });
+  });
+
+  describe("event writes respect read-only calendars", () => {
+    const calendarsBody = {
+      success: true,
+      message: null,
+      data: [
+        {
+          id: "cal-ro",
+          title: "Shared view-only",
+          connector_id: "google",
+          read_only: true,
+          origin_id: "o-ro",
+          akiflow_account_id: "a1",
+          origin_account_id: "oa1",
+        },
+      ],
+    };
+
+    function routeCalendarsOnly(): Array<{ method?: string; url: string }> {
+      const writes: Array<{ method?: string; url: string }> = [];
+      mockFetch(async (input, init) => {
+        const url = String(input);
+        if ((init?.method ?? "GET") === "GET" && url.endsWith("/v3/calendars")) {
+          return new Response(JSON.stringify(calendarsBody), { status: 200 });
+        }
+        writes.push({ method: init?.method, url });
+        return new Response(JSON.stringify({ success: true, message: null, data: [{ id: "ev-1" }] }), { status: 200 });
+      });
+      return writes;
+    }
+
+    test("deleteEvent on a read-only calendar throws before any write is sent", async () => {
+      // Given: the target calendar is read-only
+      const writes = routeCalendarsOnly();
+      const adapter = new AkiflowHttpAdapter("c", createLogger());
+
+      // When/Then: delete is refused with the same error as updateEvent
+      const err = await adapter.deleteEvent("t", "cal-ro", "ev-1").catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ApiSchemaError);
+      expect((err as Error).message).toBe('deleteEvent: calendar "Shared view-only" is read-only');
+      expect(writes).toEqual([]);
+    });
+
+    test("updateEvent on a read-only calendar throws before any write is sent (sibling guard)", async () => {
+      // Given: the target calendar is read-only
+      const writes = routeCalendarsOnly();
+      const adapter = new AkiflowHttpAdapter("c", createLogger());
+
+      // When/Then: update is refused and nothing is written
+      await expect(adapter.updateEvent("t", { calendarId: "cal-ro", eventId: "ev-1", title: "x" })).rejects.toThrow(
+        /read-only/,
+      );
+      expect(writes).toEqual([]);
+    });
+  });
+
+  describe("aki meeting ids stay inside their path segment", () => {
+    function captureAkiRequests(): string[] {
+      const urls: string[] = [];
+      mockFetch(async (input, init) => {
+        urls.push(String(input));
+        const body = init?.method === "POST" ? { data: [{ id: "t1", title: "x" }] } : { data: { id: "r1", data: {} } };
+        return new Response(JSON.stringify(body), { status: 200 });
+      });
+      return urls;
+    }
+
+    test("getRecording percent-encodes the id so '/' and '..' cannot climb out of /recordings", async () => {
+      // Given: a recording id carrying path traversal
+      const urls = captureAkiRequests();
+      const adapter = new AkiflowHttpAdapter("c", createLogger());
+
+      // When: the recording is fetched
+      await adapter.getRecording("t", "a/../../b");
+
+      // Then: the id is one encoded segment, and URL parsing keeps it under /recordings
+      expect(urls).toEqual(["https://aki.akiflow.com/api/v1/recordings/a%2F..%2F..%2Fb"]);
+      expect(new URL(urls[0] ?? "").pathname).toBe("/api/v1/recordings/a%2F..%2F..%2Fb");
+    });
+
+    test("getMeetingBrief percent-encodes the id so '/' and '..' cannot climb out of /researches", async () => {
+      // Given: a brief id carrying path traversal
+      const urls = captureAkiRequests();
+      const adapter = new AkiflowHttpAdapter("c", createLogger());
+
+      // When: the brief is fetched
+      await adapter.getMeetingBrief("t", "a/../../b");
+
+      // Then: the id is one encoded segment under /researches
+      expect(new URL(urls[0] ?? "").pathname).toBe("/api/v1/researches/a%2F..%2F..%2Fb");
+    });
+
+    test("createTaskFromActionItem percent-encodes both ids, including '?' and '#'", async () => {
+      // Given: ids that would otherwise inject path, query and fragment
+      const urls = captureAkiRequests();
+      const adapter = new AkiflowHttpAdapter("c", createLogger());
+
+      // When: a task is created from the action item
+      await adapter.createTaskFromActionItem("t", "a/../../b", "c?d#e");
+
+      // Then: both ids stay in their own segments, with no query or fragment
+      const url = new URL(urls[0] ?? "");
+      expect(url.pathname).toBe("/api/v1/recordings/createTaskFromActionItem/a%2F..%2F..%2Fb/c%3Fd%23e");
+      expect(url.search).toBe("");
+      expect(url.hash).toBe("");
+    });
+
+    test.each([".", "..", ""])("rejects the dot segment / empty id %p before any request", async (id) => {
+      // Given: an id that encodeURIComponent leaves as a dot segment (or an empty segment)
+      const urls = captureAkiRequests();
+      const adapter = new AkiflowHttpAdapter("c", createLogger());
+
+      // When/Then: every aki id-taking call rejects, and nothing is sent
+      await expect(adapter.getRecording("t", id)).rejects.toBeInstanceOf(ValidationError);
+      await expect(adapter.getMeetingBrief("t", id)).rejects.toBeInstanceOf(ValidationError);
+      await expect(adapter.createTaskFromActionItem("t", id, "ai-1")).rejects.toBeInstanceOf(ValidationError);
+      await expect(adapter.createTaskFromActionItem("t", "rec-1", id)).rejects.toBeInstanceOf(ValidationError);
+      expect(urls).toEqual([]);
     });
   });
 

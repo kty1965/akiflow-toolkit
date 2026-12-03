@@ -24,6 +24,22 @@ export const GET_MEETING_BRIEFS_TOOL_NAME = "get_meeting_briefs";
 export const GET_MEETING_BRIEF_TOOL_NAME = "get_meeting_brief";
 export const CREATE_TASK_FROM_ACTION_ITEM_TOOL_NAME = "create_task_from_action_item";
 
+// Meeting ids are interpolated into aki.akiflow.com URL paths. Recording and
+// brief ids are UUIDs, so they get a strict pattern; the action-item id format is
+// undocumented, so it only refuses what could leave its path segment.
+const AKI_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+const akiId = (description: string) =>
+  z.string().regex(AKI_ID_PATTERN, "id must be 1-128 letters, digits, '-' or '_'").describe(description);
+// biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what this rejects
+const PATH_UNSAFE = /[/\\?#%\s\u0000-\u001f\u007f]/;
+const opaqueAkiId = (description: string) =>
+  z
+    .string()
+    .min(1)
+    .max(256)
+    .refine((v) => v !== "." && v !== ".." && !PATH_UNSAFE.test(v), "id must be a single URL path segment")
+    .describe(description);
+
 const NO_ADDON_HINT = "(Meeting Assistant 유료 add-on 미구독이거나 아직 데이터가 없을 수 있습니다)";
 
 export const GET_RECORDINGS_DESCRIPTION =
@@ -144,7 +160,7 @@ export function registerMeetingTools(server: McpServer, components: MeetingTools
     GET_RECORDING_TOOL_NAME,
     {
       description: GET_RECORDING_DESCRIPTION,
-      inputSchema: { id: z.string().min(1).describe("녹음 ID") },
+      inputSchema: { id: akiId("녹음 ID") },
       annotations: { readOnlyHint: true },
     },
     async (args) => {
@@ -174,7 +190,7 @@ export function registerMeetingTools(server: McpServer, components: MeetingTools
     GET_MEETING_BRIEF_TOOL_NAME,
     {
       description: GET_MEETING_BRIEF_DESCRIPTION,
-      inputSchema: { id: z.string().min(1).describe("브리프 ID") },
+      inputSchema: { id: akiId("브리프 ID") },
       annotations: { readOnlyHint: true },
     },
     async (args) => {
@@ -192,8 +208,8 @@ export function registerMeetingTools(server: McpServer, components: MeetingTools
     {
       description: CREATE_TASK_FROM_ACTION_ITEM_DESCRIPTION,
       inputSchema: {
-        recording_id: z.string().min(1).describe("회의 녹음 ID (get_recordings로 확인)"),
-        action_item_id: z.string().min(1).describe("action item ID (get_recording으로 확인)"),
+        recording_id: akiId("회의 녹음 ID (get_recordings로 확인)"),
+        action_item_id: opaqueAkiId("action item ID (get_recording으로 확인)"),
       },
     },
     async (args) => {
