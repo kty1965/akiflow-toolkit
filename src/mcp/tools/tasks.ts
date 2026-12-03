@@ -755,7 +755,8 @@ export function formatTaskDetail(task: Task): string {
   }
   if (task.listId) lines.push(`- project: ${oneLine(task.listId)}`);
   if (task.due_date) lines.push(`- deadline: ${oneLine(task.due_date)}`);
-  if (task.priority !== null && task.priority !== undefined) lines.push(`- priority: ${task.priority}`);
+  if (task.priority !== null && task.priority !== undefined)
+    lines.push(`- priority: ${oneLine(String(task.priority))}`);
   if (Array.isArray(task.labels) && task.labels.length > 0) lines.push(`- labels: ${joinOneLine(task.labels)}`);
   if (Array.isArray(task.tags) && task.tags.length > 0) lines.push(`- tags: ${joinOneLine(task.tags)}`);
   if (Array.isArray(task.links) && task.links.length > 0) lines.push(`- links: ${joinOneLine(task.links)}`);

@@ -17,12 +17,13 @@ export function sanitizeForTerminal(text: string): string {
 
 /**
  * Collapses every control character and Unicode line/paragraph separator to a
- * single space, and swaps `{`/`}` for `(`/`)`. MCP rows end in `{id: …}` tags
- * that clients parse, so a field must not be able to start a new row or carry
- * a look-alike tag ahead of the real one.
+ * single space, and swaps `{`/`}` and `[`/`]` for `(`/`)`. MCP rows end in
+ * `{id: …}` tags and carry `[project: …]`, `[cal:…]` and `[id]` tags that
+ * clients parse, so a field must not be able to start a new row, open or close
+ * a tag, or carry a look-alike tag ahead of the real one.
  */
 export function oneLine(text: string): string {
-  return swapBraces(text.replace(LINE_BREAKING_RE, " "));
+  return swapBraces(text.replace(LINE_BREAKING_RE, " ")).replace(/\[/g, "(").replace(/\]/g, ")");
 }
 
 /**
