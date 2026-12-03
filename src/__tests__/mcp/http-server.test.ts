@@ -155,7 +155,7 @@ describe("MCP HTTP server", () => {
       // When
       const result = await timeoutsFor(request);
 
-      // Then: short until the credential checks out, then the server-wide idle timeout
+      // Then: short until the credential checks out, then the long tool-call timeout
       expect(result).toEqual({ status: 200, set: [MCP_HTTP_PRE_AUTH_TIMEOUT_SECONDS, MCP_HTTP_IDLE_TIMEOUT_SECONDS] });
       expect(MCP_HTTP_IDLE_TIMEOUT_SECONDS).toBe(255);
     });

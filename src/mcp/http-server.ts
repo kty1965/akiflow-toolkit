@@ -18,10 +18,13 @@ export const MCP_HTTP_PATH = "/mcp";
 // HTTP transport applies on /mcp, so no tool call it accepts is refused here,
 // and no other route can be made to buffer more.
 export const MCP_HTTP_MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024;
-// Bun's 10s default would cut off slow tool calls that retry the API.
+// Bun's 10s default would cut off slow tool calls that retry the API, so an
+// authorized /mcp request raises its own connection to this.
 export const MCP_HTTP_IDLE_TIMEOUT_SECONDS = 255;
 // Every client shares this one server, so a caller that has not shown a
 // credential must not hold a connection for the 255 s a tool call may need.
+// This is the server-wide idleTimeout too, so a connection that never reaches
+// the authorized branch of the handler cannot fall back to the long timeout.
 export const MCP_HTTP_PRE_AUTH_TIMEOUT_SECONDS = 10;
 
 export function resolveMcpHttpPort(env: NodeJS.ProcessEnv = process.env): number {
@@ -88,7 +91,7 @@ export function listenMcpHttp(options: {
     hostname: options.hostname,
     port: options.port,
     reusePort: false,
-    idleTimeout: MCP_HTTP_IDLE_TIMEOUT_SECONDS,
+    idleTimeout: MCP_HTTP_PRE_AUTH_TIMEOUT_SECONDS,
     maxRequestBodySize: MCP_HTTP_MAX_REQUEST_BODY_BYTES,
     fetch: options.fetch,
   });

@@ -20,8 +20,10 @@ import {
 import {
   createMcpHttpHandler,
   listenMcpHttp,
+  MCP_HTTP_IDLE_TIMEOUT_SECONDS,
   MCP_HTTP_MAX_REQUEST_BODY_BYTES,
   MCP_HTTP_PATH,
+  MCP_HTTP_PRE_AUTH_TIMEOUT_SECONDS,
 } from "@mcp/http-server.ts";
 import { readOrCreateHttpToken } from "@mcp/http-token.ts";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -459,20 +461,23 @@ describe("HTTP server identity (ADR-0022) end to end", () => {
 
   describe("connection timeouts before authentication", () => {
     const GIVE_UP_MS = 10_000;
+    // Bun checks socket timers on a 4 s tick, so a socket closes up to two
+    // ticks after its timeout runs out.
+    const SHORT_TIER_GIVE_UP_MS = (MCP_HTTP_PRE_AUTH_TIMEOUT_SECONDS + 8) * 1000;
 
     interface RawConnection {
-      /** Milliseconds from connect until the server closed it, or Infinity if it was still open at GIVE_UP_MS. */
+      /** Milliseconds from connect until the server closed it, or Infinity if it was still open at the give-up time. */
       closedAfter: Promise<number>;
       isOpen: () => boolean;
       destroy: () => void;
     }
 
-    function openRaw(port: number, request: string): RawConnection {
+    function openRaw(port: number, request: string, giveUpMs = GIVE_UP_MS): RawConnection {
       const started = Date.now();
       const socket = createConnection({ host: "127.0.0.1", port });
       let open = true;
       const closedAfter = new Promise<number>((resolveClose) => {
-        const giveUp = setTimeout(() => resolveClose(Number.POSITIVE_INFINITY), GIVE_UP_MS);
+        const giveUp = setTimeout(() => resolveClose(Number.POSITIVE_INFINITY), giveUpMs);
         socket.on("close", () => {
           open = false;
           clearTimeout(giveUp);
@@ -482,7 +487,9 @@ describe("HTTP server identity (ADR-0022) end to end", () => {
       socket.on("error", () => {});
       // Node reports the server's close only once the response bytes before it are read.
       socket.resume();
-      socket.on("connect", () => socket.write(request));
+      socket.on("connect", () => {
+        if (request) socket.write(request);
+      });
       return { closedAfter, isOpen: () => open, destroy: () => socket.destroy() };
     }
 
@@ -521,6 +528,84 @@ describe("HTTP server identity (ADR-0022) end to end", () => {
       } finally {
         for (const conn of [challenge, unauthorized, authorized]) conn.destroy();
         await shortLived.stop(true);
+      }
+    });
+
+    test("a socket that sends nothing, part of a head, or idles after a response is closed on the short timeout", {
+      timeout: 30_000,
+    }, async () => {
+      // Given: the production server, plus the same listener with a handler that never sets a per-request
+      // timeout, so only the server-wide idleTimeout governs its keep-alive socket. Bun 1.4.5 closes a
+      // socket that has not finished its first head after about 10 s whatever idleTimeout says; the
+      // keep-alive socket is the case listenMcpHttp's own setting decides.
+      const untimed = listenMcpHttp({ hostname: "127.0.0.1", port: 0, fetch: async () => new Response("ok") });
+
+      // When: one socket sends no bytes, one stops mid-head, one idles after a complete response
+      const silent = openRaw(server.port as number, "", SHORT_TIER_GIVE_UP_MS);
+      const partialHead = openRaw(
+        server.port as number,
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthoriz",
+        SHORT_TIER_GIVE_UP_MS,
+      );
+      const keptAlive = openRaw(
+        untimed.port as number,
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        SHORT_TIER_GIVE_UP_MS,
+      );
+
+      try {
+        // Then: the server closes all three on the pre-auth timeout, not the 255 s tool-call timeout
+        const closed = await Promise.all([silent.closedAfter, partialHead.closedAfter, keptAlive.closedAfter]);
+        for (const ms of closed) expect(ms).toBeLessThan(SHORT_TIER_GIVE_UP_MS);
+      } finally {
+        for (const conn of [silent, partialHead, keptAlive]) conn.destroy();
+        await untimed.stop(true);
+      }
+    });
+
+    test("an authorized /mcp request raises its connection to the long timeout on the real server", async () => {
+      // Given: the production handler, with every timeout it sets on the real Bun server recorded
+      const set: number[] = [];
+      const handler = createMcpHttpHandler(composeApp(), token);
+      const recording = listenMcpHttp({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch: (req, bunServer) =>
+          handler(req, {
+            timeout(r, seconds) {
+              set.push(seconds);
+              bunServer?.timeout(r, seconds);
+            },
+          }),
+      });
+      const recordingUrl = mcpUrl(recording);
+      const toolsList = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+
+      try {
+        // When: an authorized tool request
+        const authorized = await fetch(recordingUrl, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+          },
+          body: toolsList,
+        });
+
+        // Then: short until the credential checks out, then the long tool-call timeout
+        expect(authorized.status).toBe(200);
+        expect(set).toEqual([MCP_HTTP_PRE_AUTH_TIMEOUT_SECONDS, MCP_HTTP_IDLE_TIMEOUT_SECONDS]);
+
+        // When: the same request without a credential
+        set.length = 0;
+        const unauthorized = await fetch(recordingUrl, { method: "POST", body: toolsList });
+
+        // Then: it never leaves the short timeout
+        expect(unauthorized.status).toBe(401);
+        expect(set).toEqual([MCP_HTTP_PRE_AUTH_TIMEOUT_SECONDS]);
+      } finally {
+        await recording.stop(true);
       }
     });
   });
