@@ -1,4 +1,4 @@
-#!/usr/bin/env bun
+#!/usr/bin/env -S bun --no-env-file --config=/dev/null
 import { detectMcpMode } from "./mcp-mode.ts";
 
 const mode = detectMcpMode(process.argv);
