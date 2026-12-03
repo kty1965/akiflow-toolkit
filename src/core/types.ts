@@ -249,15 +249,19 @@ export interface Credentials {
   accountId?: string;
 }
 
-// An explicit login is about to replace the stored account with another one.
+// An explicit login is about to replace the bound account with another one.
+// `to` is undefined when the new token names no account.
 export interface AccountSwitch {
   from: string;
-  to: string;
+  to?: string;
 }
 
 export interface InteractiveAuthOptions {
-  // Called before the new credentials are saved.
-  onAccountSwitch?: (change: AccountSwitch) => void;
+  // Asked before the new credentials are saved. Without it, or unless it
+  // resolves to true, the switch is refused.
+  confirmAccountSwitch?: (change: AccountSwitch) => Promise<boolean>;
+  // Called before saving when a login binds an account and none was bound.
+  onAccountBound?: (accountId: string) => void;
 }
 
 // Auth status

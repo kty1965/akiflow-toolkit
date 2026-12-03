@@ -46,7 +46,7 @@ _af_completion() {
 
   case "$prev" in
     auth)
-      COMPREPLY=( $(compgen -W "status logout refresh --manual" -- "$cur") )
+      COMPREPLY=( $(compgen -W "status logout refresh --manual --switch-account" -- "$cur") )
       return 0
       ;;
     task)

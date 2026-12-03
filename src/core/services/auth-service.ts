@@ -4,7 +4,7 @@
 // CDP (TASK-19) is interactive-only — see authenticateInteractive().
 // ---------------------------------------------------------------------------
 
-import { AuthExpiredError, AuthSourceMissingError, NetworkError } from "../errors/index.ts";
+import { AccountSwitchRefusedError, AuthExpiredError, AuthSourceMissingError, NetworkError } from "../errors/index.ts";
 import type { BrowserDataPort } from "../ports/browser-data-port.ts";
 import type { LoggerPort } from "../ports/logger-port.ts";
 import type { StoragePort } from "../ports/storage-port.ts";
@@ -21,8 +21,9 @@ export const PROACTIVE_REFRESH_SKEW_MS = 2 * 60 * 1000;
 const MAX_ACCOUNT_ID_LENGTH = 128;
 
 // Browser readers pick tokens out of stores that other people can write to,
-// so a headless caller must never let one move af to another account. Only an
-// explicit login by the user may switch accounts.
+// so a headless caller must never let one pick af's account: it may only
+// renew the account that is already bound. Only an explicit login by the user
+// may bind a first account or, once confirmed, switch to another.
 type AccountPolicy =
   | { mode: "headless" }
   | ({ mode: "interactive"; previousAccountId?: string } & InteractiveAuthOptions);
@@ -70,18 +71,23 @@ export class AuthService {
     // have no browser to fall back to. Refreshing slightly early keeps an
     // in-flight request from racing the expiry.
     if (stored) {
-      const refreshed = await this.recoverTier1Refresh(stored, policy);
+      const refreshed = await this.recoverTier1Refresh(stored);
       if (refreshed) return refreshed;
       if (!this.isExpired(stored)) return stored;
+    }
+
+    const boundId = boundAccountId(stored, policy);
+    if (policy.mode === "headless" && boundId === undefined) {
+      throw new AuthSourceMissingError("no Akiflow account is logged in; run 'af auth' in a terminal");
     }
 
     for (const reader of this.deps.browserReaders) {
       try {
         const extracted = await reader.extract();
         if (extracted) {
-          const creds = this.bindAccount(
+          const creds = await this.bindAccount(
             await this.tokensToCredentials(extracted, stored),
-            boundAccountId(stored, policy),
+            boundId,
             policy,
             reader.constructor.name,
           );
@@ -90,6 +96,7 @@ export class AuthService {
           return creds;
         }
       } catch (err) {
+        if (err instanceof AccountSwitchRefusedError) throw err;
         this.deps.logger.debug("browser reader failed", {
           reader: reader.constructor.name,
           err: String(err),
@@ -116,12 +123,24 @@ export class AuthService {
 
   /**
    * `af auth refresh`: drop the stored credentials and log in again. The
-   * account that was logged out stays the reference for the switch notice.
+   * account that was logged out stays the reference for a switch, and a
+   * refused switch puts the dropped credentials back.
    */
   async reauthenticateInteractive(options: InteractiveAuthOptions = {}): Promise<Credentials> {
     const previous = await this.deps.storage.loadCredentials();
     await this.logout();
-    return this.loginInteractive({ mode: "interactive", ...options, previousAccountId: storedAccountId(previous) });
+    try {
+      return await this.loginInteractive({
+        mode: "interactive",
+        ...options,
+        previousAccountId: storedAccountId(previous),
+      });
+    } catch (err) {
+      if (err instanceof AccountSwitchRefusedError && previous && !(await this.deps.storage.loadCredentials())) {
+        await this.deps.storage.saveCredentials(previous);
+      }
+      throw err;
+    }
   }
 
   private async loginInteractive(policy: AccountPolicy): Promise<Credentials> {
@@ -141,7 +160,7 @@ export class AuthService {
       if (!extracted) throw err;
 
       const stored = await this.deps.storage.loadCredentials();
-      const creds = this.bindAccount(
+      const creds = await this.bindAccount(
         await this.tokensToCredentials(extracted, null, "cdp"),
         boundAccountId(stored, policy),
         policy,
@@ -177,7 +196,7 @@ export class AuthService {
     }
 
     // Tier 1 — refresh access token
-    const tier1 = await this.recoverTier1Refresh(lastCreds, HEADLESS);
+    const tier1 = await this.recoverTier1Refresh(lastCreds);
     if (tier1) {
       try {
         return await fn(tier1.accessToken);
@@ -216,18 +235,18 @@ export class AuthService {
     throw lastUnauthorized;
   }
 
-  private async recoverTier1Refresh(creds: Credentials, policy: AccountPolicy): Promise<Credentials | null> {
+  private async recoverTier1Refresh(creds: Credentials): Promise<Credentials | null> {
     try {
-      return await this.refreshStoredOnce(creds, policy);
+      return await this.refreshStoredOnce(creds);
     } catch (err) {
       this.deps.logger.debug("[auth] tier 1 refresh failed", { err: String(err) });
       return null;
     }
   }
 
-  private refreshStoredOnce(creds: Credentials, policy: AccountPolicy): Promise<Credentials | null> {
+  private refreshStoredOnce(creds: Credentials): Promise<Credentials | null> {
     if (!this.storedRefreshPromise) {
-      const run = () => this.refreshStored(creds, policy);
+      const run = () => this.refreshStored(creds);
       const locked = this.deps.storage.withRefreshLock ? this.deps.storage.withRefreshLock(run) : run();
       this.storedRefreshPromise = locked.finally(() => {
         this.storedRefreshPromise = null;
@@ -239,13 +258,19 @@ export class AuthService {
   // Must run under the refresh lock. Akiflow rotates refresh tokens, so another
   // process (CLI vs. MCP server) may have spent ours while we waited: adopt its
   // result, or refresh with the token currently on disk rather than our copy.
-  private async refreshStored(creds: Credentials, policy: AccountPolicy): Promise<Credentials | null> {
-    const onDisk = (await this.deps.storage.loadCredentials()) ?? creds;
+  // Binds headlessly even for `af auth`: the stored refresh token is af's own,
+  // so another account from it is refused rather than offered, and no prompt
+  // ever waits while the lock is held.
+  private async refreshStored(creds: Credentials): Promise<Credentials | null> {
+    // Nothing on disk means a logout happened meanwhile; refreshing our copy
+    // would log back in.
+    const onDisk = await this.deps.storage.loadCredentials();
+    if (!onDisk) return null;
     if (onDisk.accessToken !== creds.accessToken && !this.isExpiringSoon(onDisk)) return onDisk;
     if (!onDisk.refreshToken) return null;
 
     const refreshed = await this.refreshOnce(onDisk.refreshToken);
-    const newCreds = this.bindAccount(
+    const newCreds = await this.bindAccount(
       {
         ...onDisk,
         accessToken: refreshed.access_token,
@@ -253,8 +278,8 @@ export class AuthService {
         expiresAt: Date.now() + refreshed.expires_in * 1000,
         savedAt: new Date().toISOString(),
       },
-      boundAccountId(onDisk, policy),
-      policy,
+      storedAccountId(onDisk),
+      HEADLESS,
       "refresh",
     );
     if (!newCreds) return null;
@@ -272,13 +297,15 @@ export class AuthService {
 
   private async recoverTier3Browser(): Promise<Credentials | null> {
     const stored = await this.deps.storage.loadCredentials();
+    const boundId = storedAccountId(stored);
+    if (boundId === undefined) return null;
     for (const reader of this.deps.browserReaders) {
       try {
         const extracted = await reader.extract();
         if (!extracted) continue;
-        const newCreds = this.bindAccount(
+        const newCreds = await this.bindAccount(
           await this.tokensToCredentials(extracted, stored),
-          storedAccountId(stored),
+          boundId,
           HEADLESS,
           reader.constructor.name,
         );
@@ -299,7 +326,7 @@ export class AuthService {
     const refreshed = await this.deps.refreshAccessToken(refreshToken);
     const stored = await this.deps.storage.loadCredentials();
     const policy: AccountPolicy = { mode: "interactive", ...options };
-    const creds = this.bindAccount(
+    const creds = await this.bindAccount(
       {
         accessToken: refreshed.access_token,
         refreshToken: refreshed.refresh_token ?? refreshToken,
@@ -340,27 +367,36 @@ export class AuthService {
     await this.deps.storage.clearCredentials();
   }
 
-  // Headless callers get null for any token not proven to be the bound
-  // account, one without a `sub` included, and must keep what is stored.
-  private bindAccount(
+  // Any token not proven to be the bound account, one without a `sub`
+  // included, is a switch. Headless callers get null for it and must keep what
+  // is stored; interactive ones get it only once the person confirms. With no
+  // account bound, the only headless caller that reaches here is the refresh
+  // of af's own stored token, whose account it may adopt.
+  private async bindAccount(
     creds: Credentials,
     boundId: string | undefined,
     policy: AccountPolicy,
     origin: string,
-  ): Credentials | null {
+  ): Promise<Credentials | null> {
     const accountId = accountIdFromAccessToken(creds.accessToken);
-    if (boundId === undefined || accountId === boundId) return { ...creds, accountId };
+    const bound = { ...creds, accountId };
+    if (boundId === undefined) {
+      if (policy.mode === "interactive" && accountId !== undefined) policy.onAccountBound?.(accountId);
+      return bound;
+    }
+    if (accountId === boundId) return bound;
 
     if (policy.mode === "headless") {
       this.deps.logger.warn(
-        "[auth] refused a token for another Akiflow account; kept the stored credentials. Run 'af auth refresh' to switch accounts.",
+        "[auth] refused a token for another Akiflow account; kept the stored credentials. To switch accounts, run 'af auth refresh', which asks before switching.",
         { origin, storedAccountId: boundId, tokenAccountId: accountId ?? null },
       );
       return null;
     }
 
-    if (accountId !== undefined) policy.onAccountSwitch?.({ from: boundId, to: accountId });
-    return { ...creds, accountId };
+    const confirmed = await policy.confirmAccountSwitch?.({ from: boundId, to: accountId });
+    if (confirmed !== true) throw new AccountSwitchRefusedError("account switch was not confirmed");
+    return bound;
   }
 
   private isExpired(creds: Credentials): boolean {

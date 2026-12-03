@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  AccountSwitchRefusedError,
   AkiflowError,
   ApiSchemaError,
   AuthError,
@@ -81,6 +82,19 @@ describe("core/errors", () => {
       // Then
       expect(err.code).toBe("AUTH_SOURCE_MISSING");
       expect(err instanceof AuthError).toBe(true);
+    });
+  });
+
+  describe("AccountSwitchRefusedError", () => {
+    test("is an AuthError but not a missing source, so a login never falls back from it", () => {
+      // Given
+      const err = new AccountSwitchRefusedError("account switch was not confirmed");
+
+      // Then: auth exit code, and a hint that names the scripted way to switch
+      expect(err.code).toBe("AUTH_SWITCH_REFUSED");
+      expect(err instanceof AuthError).toBe(true);
+      expect(err instanceof AuthSourceMissingError).toBe(false);
+      expect(err.hint).toContain("--switch-account");
     });
   });
 
