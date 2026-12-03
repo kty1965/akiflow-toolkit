@@ -10,7 +10,9 @@ import {
   createLaunchdBackend,
   createSystemdBackend,
   installService,
+  LAUNCHER_NAME,
   renderLaunchdPlist,
+  renderLauncherScript,
   renderSystemdUnit,
   resolveServiceBackend,
   resolveServiceProgram,
@@ -181,13 +183,23 @@ describe("unit rendering", () => {
     url: "http://127.0.0.1:7823/mcp",
   };
 
-  test("launchd plist escapes XML and restarts only after a failed exit", () => {
-    const plist = renderLaunchdPlist(spec, "/logs/af.log");
-    expect(plist).toContain("<string>/Users/a&amp;b/bun</string>");
+  test("launchd plist runs the launcher, escapes XML and restarts only after a failed exit", () => {
+    const plist = renderLaunchdPlist(spec, "/Users/a&b/akiflow-mcp", "/logs/af.log");
+    expect(plist).toContain("<array>\n    <string>/Users/a&amp;b/akiflow-mcp</string>\n  </array>");
+    expect(plist).not.toContain("bun");
     expect(plist).toContain(`<string>${SERVICE_LABEL}</string>`);
     expect(plist).toContain("<key>RunAtLoad</key>\n  <true/>");
     expect(plist).toContain("<key>SuccessfulExit</key>\n    <false/>");
     expect(plist).toContain("<key>AF_CONFIG_DIR</key>\n    <string>/cfg/100%/$HOME</string>");
+  });
+
+  test("launcher execs the program with every argument intact", async () => {
+    const launcher = join(home, LAUNCHER_NAME);
+    await writeFile(launcher, renderLauncherScript({ ...spec, program: ["/bin/echo", "it's", "a b", "$HOME"] }));
+
+    const proc = Bun.spawn(["/bin/sh", launcher], { stdout: "pipe" });
+    expect(await new Response(proc.stdout).text()).toBe("it's a b $HOME\n");
+    expect(await proc.exited).toBe(0);
   });
 
   test("systemd unit quotes arguments and escapes specifiers", () => {
@@ -218,9 +230,13 @@ describe("installService — launchd", () => {
     await installService(launchdContext());
 
     const plistPath = join(home, "Library", "LaunchAgents", `${SERVICE_LABEL}.plist`);
+    const launcherPath = join(home, "Library", "Application Support", "akiflow-toolkit", LAUNCHER_NAME);
     const plist = await readFile(plistPath, "utf-8");
-    expect(plist).toContain("<string>/opt/mise/installs/af/latest/bin/af</string>");
+    expect(plist).toContain(`<string>${launcherPath}</string>`);
     expect(plist).toContain(`<string>${configDir}</string>`);
+    expect(await readFile(launcherPath, "utf-8")).toContain(`exec '${BUN_LINK}' '${AF_LINK}' '--mcp' '--http'`);
+    expect((await stat(launcherPath)).mode & 0o777).toBe(0o755);
+    expect(out.text()).toContain(`background item "${LAUNCHER_NAME}"`);
     expect(sys.calls).toEqual([`launchctl print ${TARGET}`, `launchctl bootstrap gui/${UID} ${plistPath}`]);
     expect((await stat(join(configDir, "mcp-http-token"))).isFile()).toBe(true);
     expect(out.text()).toContain("http://127.0.0.1:7823/mcp (reachable)");
@@ -274,7 +290,7 @@ describe("installService — launchd", () => {
 });
 
 describe("uninstallService — launchd", () => {
-  test("boots the job out and removes the plist", async () => {
+  test("boots the job out and removes the plist and launcher", async () => {
     await installService(launchdContext());
     sys.calls = [];
 
@@ -282,6 +298,9 @@ describe("uninstallService — launchd", () => {
 
     expect(sys.calls).toEqual([`launchctl bootout ${TARGET}`]);
     await expect(stat(join(home, "Library", "LaunchAgents", `${SERVICE_LABEL}.plist`))).rejects.toThrow();
+    await expect(
+      stat(join(home, "Library", "Application Support", "akiflow-toolkit", LAUNCHER_NAME)),
+    ).rejects.toThrow();
     expect(out.text()).toContain("af setup claude-code");
   });
 

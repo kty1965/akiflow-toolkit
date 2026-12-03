@@ -165,6 +165,11 @@ Logs: `~/Library/Logs/akiflow-mcp.log` (macOS), `journalctl --user -u akiflow-mc
 The service runs `af` with absolute paths and a pinned `AF_CONFIG_DIR`, since launchd and systemd
 do not load your shell profile (mise/asdf `PATH`, `XDG_CONFIG_HOME`).
 
+On macOS, install shows a "Background Items Added" notification for **akiflow-mcp**, and the item
+appears under System Settings → General → Login Items. That is this server: launchd starts it
+through `~/Library/Application Support/akiflow-toolkit/akiflow-mcp`, a small script that runs
+`bun af --mcp --http`. Turning it off there stops the server from starting at login.
+
 Requests must carry `Authorization: Bearer <token>`. The token is generated on first start
 at `~/.config/akiflow/mcp-http-token` (mode 0600) and copied into the Claude Code config by
 `setup --http`.

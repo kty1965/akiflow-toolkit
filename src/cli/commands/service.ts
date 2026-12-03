@@ -5,7 +5,7 @@
 // ---------------------------------------------------------------------------
 
 import { realpathSync } from "node:fs";
-import { access, mkdir, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
@@ -20,6 +20,7 @@ export class ServiceError extends Error {}
 
 export const SERVICE_LABEL = "com.github.kty1965.akiflow-mcp";
 export const SYSTEMD_UNIT = "akiflow-mcp.service";
+export const LAUNCHER_NAME = "akiflow-mcp";
 
 export interface CliWriter {
   write(chunk: string): boolean;
@@ -78,6 +79,7 @@ export interface ServiceContext {
 export interface ServiceBackend {
   readonly kind: string;
   readonly unitPath: string;
+  readonly launcherPath?: string;
   readonly logHint: string;
   readonly installNote?: string;
   render(spec: ServiceSpec): string;
@@ -135,8 +137,20 @@ function escapeXml(value: string): string {
     .replace(/'/g, "&apos;");
 }
 
-export function renderLaunchdPlist(spec: ServiceSpec, logPath: string): string {
-  const args = spec.program.map((arg) => `    <string>${escapeXml(arg)}</string>`).join("\n");
+function quoteShellArg(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+export function renderLauncherScript(spec: ServiceSpec): string {
+  return `#!/bin/sh
+# Written by 'af service install'. macOS lists background items by this file's name.
+exec ${spec.program.map(quoteShellArg).join(" ")}
+`;
+}
+
+// The plist runs the launcher rather than bun: System Settings names a background
+// item after its executable's signer, which for bun is a person, not this tool.
+export function renderLaunchdPlist(spec: ServiceSpec, launcherPath: string, logPath: string): string {
   const env = Object.entries(spec.env)
     .map(([key, value]) => `    <key>${escapeXml(key)}</key>\n    <string>${escapeXml(value)}</string>`)
     .join("\n");
@@ -148,7 +162,7 @@ export function renderLaunchdPlist(spec: ServiceSpec, logPath: string): string {
   <string>${SERVICE_LABEL}</string>
   <key>ProgramArguments</key>
   <array>
-${args}
+    <string>${escapeXml(launcherPath)}</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -210,14 +224,17 @@ async function runChecked(run: CommandRunner, cmd: readonly string[]): Promise<v
 
 export function createLaunchdBackend(home: string, uid: number, run: CommandRunner): ServiceBackend {
   const unitPath = join(home, "Library", "LaunchAgents", `${SERVICE_LABEL}.plist`);
+  const launcherPath = join(home, "Library", "Application Support", "akiflow-toolkit", LAUNCHER_NAME);
   const logPath = join(home, "Library", "Logs", "akiflow-mcp.log");
   const domain = `gui/${uid}`;
   const target = `${domain}/${SERVICE_LABEL}`;
   return {
     kind: `launchd agent ${SERVICE_LABEL}`,
     unitPath,
+    launcherPath,
     logHint: logPath,
-    render: (spec) => renderLaunchdPlist(spec, logPath),
+    installNote: `macOS may notify you that a background item "${LAUNCHER_NAME}" was added: that is this server (System Settings > General > Login Items).`,
+    render: (spec) => renderLaunchdPlist(spec, launcherPath, logPath),
     isLoaded: async () => (await run(["launchctl", "print", target])).code === 0,
     load: async () => {
       await mkdir(dirname(logPath), { recursive: true });
@@ -310,6 +327,11 @@ export async function installService(ctx: ServiceContext): Promise<void> {
     );
   }
 
+  if (backend.launcherPath) {
+    await mkdir(dirname(backend.launcherPath), { recursive: true });
+    await writeFile(backend.launcherPath, renderLauncherScript(spec), "utf-8");
+    await chmod(backend.launcherPath, 0o755);
+  }
   await mkdir(dirname(backend.unitPath), { recursive: true });
   await writeFile(backend.unitPath, backend.render(spec), { encoding: "utf-8", mode: 0o644 });
   await backend.load();
@@ -317,6 +339,7 @@ export async function installService(ctx: ServiceContext): Promise<void> {
   const up = await waitFor(() => probe(spec.url), sleep);
   stdout.write(`✓ Installed ${backend.kind}\n`);
   stdout.write(`  Unit:    ${backend.unitPath}\n`);
+  if (backend.launcherPath) stdout.write(`  Runs:    ${backend.launcherPath}\n`);
   stdout.write(`  Command: ${spec.program.join(" ")}\n`);
   stdout.write(`  Server:  ${spec.url} (${up ? "reachable" : "not reachable yet"})\n`);
   stdout.write(`  Logs:    ${backend.logHint}\n`);
@@ -334,6 +357,7 @@ export async function uninstallService(ctx: ServiceContext): Promise<void> {
   const installed = await fileExists(backend.unitPath);
   await backend.unload();
   await rm(backend.unitPath, { force: true });
+  if (backend.launcherPath) await rm(backend.launcherPath, { force: true });
   await backend.afterRemove();
   if (!installed) {
     stdout.write(`Not installed: ${backend.unitPath}\n`);
