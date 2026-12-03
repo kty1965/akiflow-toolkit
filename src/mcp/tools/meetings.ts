@@ -10,7 +10,7 @@
 import type { TaskCommandService } from "@core/services/task-command-service.ts";
 import type { TaskQueryService } from "@core/services/task-query-service.ts";
 import type { MeetingBrief, Recording } from "@core/types.ts";
-import { oneLine } from "@core/utils/sanitize-text.ts";
+import { oneLine, quotedBlock, quotedJson } from "@core/utils/sanitize-text.ts";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
@@ -89,7 +89,7 @@ export function formatRecordingDetailForLLM(recording: Recording): string {
   lines.push(`- when: ${oneLine(recording.startTime)} → ${oneLine(recording.endTime)}`);
   lines.push("");
   lines.push("### 요약");
-  lines.push(recording.summary ?? "(요약 없음)");
+  lines.push(recording.summary ? quotedBlock(recording.summary) : "(요약 없음)");
 
   lines.push("");
   lines.push(`### Action Items — ${recording.actionItems.length}건`);
@@ -126,7 +126,7 @@ export function formatMeetingBriefDetailForLLM(brief: MeetingBrief): string {
   if (brief.originEventId) lines.push(`- event: ${oneLine(brief.originEventId)}`);
   lines.push("");
   lines.push("### 내용");
-  lines.push(brief.data ? JSON.stringify(brief.data, null, 2) : "(내용 없음)");
+  lines.push(brief.data ? quotedJson(brief.data) : "(내용 없음)");
   return lines.join("\n");
 }
 

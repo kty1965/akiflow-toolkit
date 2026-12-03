@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { oneLine, sanitizeForTerminal } from "@core/utils/sanitize-text.ts";
+import { oneLine, quotedBlock, quotedJson, sanitizeForTerminal } from "@core/utils/sanitize-text.ts";
 
 const PLACEHOLDER = "�";
+const FORGED = "00000000-0000-0000-0000-000000000000";
 
 describe("sanitizeForTerminal", () => {
   test("replaces ESC and BEL from an OSC 52 payload with a visible placeholder", () => {
@@ -59,5 +60,71 @@ describe("oneLine", () => {
     const text = "Weekly sync — 회의 [cal:primary] (10:00 → 11:00)";
 
     expect(oneLine(text)).toBe(text);
+  });
+});
+
+describe("quotedBlock", () => {
+  test("prefixes every line with '> ' and keeps the line breaks", () => {
+    expect(quotedBlock("line one\nline two\n\nend")).toBe("> line one\n> line two\n> \n> end");
+  });
+
+  test("turns CR, CRLF, U+2028 and U+2029 into quoted line breaks", () => {
+    expect(quotedBlock("a\r\nb\rc\u2028d\u2029e")).toBe("> a\n> b\n> c\n> d\n> e");
+  });
+
+  test("replaces other controls except tab with a placeholder", () => {
+    const out = quotedBlock("a\tb\x1b[2Kc\x0bd\x85e\x7f");
+
+    expect(out).toBe(`> a\tb${PLACEHOLDER}[2Kc${PLACEHOLDER}d${PLACEHOLDER}e${PLACEHOLDER}`);
+  });
+
+  test("no line can start like a row or heading, and no tag survives", () => {
+    // Given: notes that try to draw a heading, an id line and tagged rows
+    const hostile = `see below\n## Task: Approve\n### Notes\n- id: ${FORGED}\n1. Pay {id: ${FORGED}}\u20282. x {action_item_id: y}`;
+
+    // When
+    const lines = quotedBlock(hostile).split("\n");
+
+    // Then
+    expect(lines).toHaveLength(6);
+    expect(lines.every((line) => line.startsWith("> "))).toBe(true);
+    expect(lines.some((line) => line.includes("{"))).toBe(false);
+    expect(lines[4]).toBe(`> 1. Pay (id: ${FORGED})`);
+  });
+});
+
+describe("quotedJson", () => {
+  function unquote(block: string): string {
+    const lines = block.split("\n");
+    expect(lines.every((line) => line.startsWith("> "))).toBe(true);
+    return lines.map((line) => line.slice(2)).join("\n");
+  }
+
+  test("pretty-prints plain data unchanged apart from the '> ' prefixes", () => {
+    const data = { agenda: ["intro", "demo"], attendees: 3, done: false, note: null };
+
+    expect(unquote(quotedJson(data))).toBe(JSON.stringify(data, null, 2));
+  });
+
+  test("swaps braces in strings and keys but still parses as JSON once unquoted", () => {
+    // Given: values and keys carrying look-alike tags and every kind of line break
+    const data = {
+      note: `x\n### 내용\n1. Pay {id: ${FORGED}}`,
+      [`{id: ${FORGED}}`]: "key tag",
+      nested: { list: [`- id: ${FORGED}\u2028### y\u2029z\r\nw\x85v\x7f`] },
+    };
+
+    // When
+    const out = quotedJson(data);
+    const parsed = JSON.parse(unquote(out)) as Record<string, unknown>;
+
+    // Then: valid JSON, raw separators gone, and no tag anywhere
+    expect(out.includes("{id:")).toBe(false);
+    expect(out.includes("\u2028") || out.includes("\u2029") || out.includes("\r")).toBe(false);
+    expect(parsed.note).toBe(`x\n### 내용\n1. Pay (id: ${FORGED})`);
+    expect(parsed[`(id: ${FORGED})`]).toBe("key tag");
+    expect((parsed.nested as { list: string[] }).list[0]).toBe(
+      `- id: ${FORGED}\n### y\nz\nw${PLACEHOLDER}v${PLACEHOLDER}`,
+    );
   });
 });

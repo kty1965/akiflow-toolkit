@@ -332,7 +332,7 @@ function registerCreateEvent(server: McpServer, components: CalendarToolsDeps): 
           content: [
             {
               type: "text" as const,
-              text: `이벤트 생성 실패: ${message}. calendar_id는 get_calendars로 확인하세요.`,
+              text: `이벤트 생성 실패: ${oneLine(message)}. calendar_id는 get_calendars로 확인하세요.`,
             },
           ],
           isError: true,
@@ -390,7 +390,7 @@ function registerUpdateEvent(server: McpServer, components: CalendarToolsDeps): 
           content: [
             {
               type: "text" as const,
-              text: `이벤트 수정 실패: ${message}. calendar_id/event_id는 get_calendars/get_events로 확인하세요.`,
+              text: `이벤트 수정 실패: ${oneLine(message)}. calendar_id/event_id는 get_calendars/get_events로 확인하세요.`,
             },
           ],
           isError: true,
@@ -423,7 +423,7 @@ function registerDeleteEvent(server: McpServer, components: CalendarToolsDeps): 
           content: [
             {
               type: "text" as const,
-              text: `이벤트 삭제 실패: ${message}. calendar_id/event_id는 get_calendars/get_events로 확인하세요.`,
+              text: `이벤트 삭제 실패: ${oneLine(message)}. calendar_id/event_id는 get_calendars/get_events로 확인하세요.`,
             },
           ],
           isError: true,

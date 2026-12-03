@@ -11,7 +11,7 @@ import type { LoggerPort } from "@core/ports/logger-port.ts";
 import type { CreateTaskInput, UpdateTaskInput } from "@core/services/task-command-service.ts";
 import { duplicateTask } from "@core/services/task-duplicate.ts";
 import type { Task, TaskQueryOptions } from "@core/types.ts";
-import { oneLine } from "@core/utils/sanitize-text.ts";
+import { oneLine, quotedBlock } from "@core/utils/sanitize-text.ts";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
@@ -763,7 +763,7 @@ export function formatTaskDetail(task: Task): string {
   lines.push(`- done: ${task.done ? "✓" : "✗"}`);
   lines.push("");
   lines.push("### Notes");
-  lines.push(task.description ? task.description : "(no notes)");
+  lines.push(task.description ? quotedBlock(task.description) : "(no notes)");
   return lines.join("\n");
 }
 
