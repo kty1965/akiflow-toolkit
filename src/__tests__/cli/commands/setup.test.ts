@@ -323,6 +323,45 @@ describe("registerMcpServer — http entry", () => {
     expect(same.state).toBe("already");
     expect(rotated.state).toBe("cancelled");
   });
+
+  test("the overwrite prompt hides the old bearer token", async () => {
+    // Given: an http entry whose token no longer matches
+    const configPath = join(home, ".claude.json");
+    await registerMcpServer(configPath, buildHttpEntry("old-secret", 7823), rejectingConfirm());
+    let prompt = "";
+
+    // When: registering the new token and declining
+    await registerMcpServer(configPath, buildHttpEntry("new-tok", 7823), async (message) => {
+      prompt = message;
+      return false;
+    });
+
+    // Then: the header is named, its value is not
+    expect(prompt).toContain('"Authorization": "<redacted>"');
+    expect(prompt).toContain('"url": "http://127.0.0.1:7823/mcp"');
+    expect(prompt).not.toContain("old-secret");
+  });
+
+  test("the overwrite prompt hides env values of a custom stdio entry", async () => {
+    // Given: a hand-edited stdio entry carrying a secret in env
+    const configPath = join(home, ".claude.json");
+    await writeFile(
+      configPath,
+      JSON.stringify({ mcpServers: { akiflow: { command: "af", args: ["--mcp"], env: { AF_TOKEN: "s3cret" } } } }),
+    );
+    let prompt = "";
+
+    // When: switching to http and declining
+    await registerMcpServer(configPath, buildHttpEntry("tok", 7823), async (message) => {
+      prompt = message;
+      return false;
+    });
+
+    // Then: the command stays readable, the env value does not appear
+    expect(prompt).toContain('"command": "af"');
+    expect(prompt).toContain('"AF_TOKEN": "<redacted>"');
+    expect(prompt).not.toContain("s3cret");
+  });
 });
 
 // ---------------------------------------------------------------------------
