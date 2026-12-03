@@ -17,7 +17,7 @@
 - **CLI** (`af`): 터미널에서 할 일 관리 — 추가, 조회, 완료, 일정 지정, 프로젝트, 캘린더
 - **MCP 서버**: Model Context Protocol 로 AI 에이전트와 연동
   - `af --mcp` — stdio, 에디터 세션마다 서버 하나
-  - `af --mcp --http` — 모든 세션이 함께 쓰는 Streamable HTTP 서버 하나 ([자세히](#shared-mcp-server-http))
+  - `af --mcp --http` — 모든 세션이 함께 쓰는 Streamable HTTP 서버 하나. `af service install` 로 로그인 시 자동 실행 ([자세히](#shared-mcp-server-http))
 - **자동 인증**: macOS 에서는 브라우저 데이터(IndexedDB, 쿠키)에서 토큰을 추출하고, 그 외에는 CDP 로 Chrome 로그인 창을 엽니다. DevTools 에서 직접 복사할 필요가 없습니다.
 - **토큰 자동 복구**: access token 만료 2분 전에 갱신하고, 오래 떠 있는 MCP 서버가 유휴 상태여도 인증을 유지하며, 401 이 나면 refresh → 디스크 재로드 → 브라우저 재추출 순으로 복구합니다. 갱신은 프로세스 간에 직렬화(`auth.json.lock`)되어 CLI 와 MCP 서버가 동시에 갱신하지 않습니다.
 - **여러 브라우저 지원**: Chrome, Arc, Brave, Edge, Safari (macOS)
@@ -34,7 +34,11 @@
 `akiflow-toolkit` 은 [Bun](https://bun.sh) 런타임 전용 CLI 입니다. Node.js 로는 실행할 수 없습니다.
 
 - 배포 번들이 `bun:sqlite` 등 Bun 네이티브 모듈을 직접 사용합니다 (Chrome cookie DB 파싱 용도).
-- shebang 이 `#!/usr/bin/env bun` 으로 고정되어 있습니다.
+- shebang 은 `#!/usr/bin/env -S bun --no-env-file --config=/dev/null` 입니다.
+  - `af` 를 실행한 폴더의 `.env` 와 `bunfig.toml`(preload 스크립트 포함)을 읽지 않습니다. 그래서 받아 온 저장소 안에서 `af` 나 stdio MCP 서버를 띄워도, 그 저장소의 코드나 환경변수가 섞여 들어오지 않습니다.
+  - `AF_*` 같은 설정은 셸 환경변수로 넘겨야 합니다.
+  - 컴파일 바이너리도 같은 이유로 `--no-compile-autoload-dotenv --no-compile-autoload-bunfig` 로 빌드합니다.
+  - `env -S` 가 필요합니다. macOS 와 GNU coreutils 8.30 이상에서 지원합니다.
 - Bun 은 Node.js 호환 API 를 대부분 지원하므로 기능상 제약은 거의 없습니다.
 
 > Node.js 지원이 필요하면 `better-sqlite3` 로 교체하는 별도 마이그레이션이 필요합니다 ([docs/tasks/](./docs/tasks/) 참고).
@@ -132,6 +136,8 @@ af auth
 # CLI 사용
 af ls
 af add "New task" --today
+af add "Review PR" --description "notes" --link https://github.com/org/repo/pull/1 --json
+echo "long notes" | af add "From stdin" --description -
 
 # Claude Code 에 MCP 등록 (stdio)
 af setup claude-code
@@ -146,17 +152,40 @@ af setup claude-code
 인증 keep-alive 하나, 토큰 갱신 하나를 — 같이 쓰게 하려면 HTTP 모드로 실행합니다.
 
 ```bash
-# 1. 서버 실행 (127.0.0.1:7823/mcp, 포트는 AF_MCP_HTTP_PORT 로 변경)
-af --mcp --http
+# 1. 로그인 시 서버 자동 실행: macOS 는 launchd agent, Linux 는 systemd user unit
+#    (127.0.0.1:7823/mcp, 포트는 AF_MCP_HTTP_PORT 로 변경)
+af service install
 
 # 2. Claude Code 가 이 서버를 보게 설정 (~/.claude.json 에 { type: "http", url, headers } 기록)
 af setup claude-code --http
 ```
 
+새로 여는 Claude Code 세션은 공유 서버에 붙습니다. 이미 열려 있는 세션은 재시작할 때까지
+자기 stdio 서버를 계속 씁니다.
+
+| 명령 | 하는 일 |
+|------|---------|
+| `af service status` | 설치됐는지, 실행 중인지, URL 이 응답하는지 확인 |
+| `af service restart` | `af` 업그레이드 후 재시작 (클라이언트는 알아서 다시 붙음) |
+| `af service uninstall` | 서비스 중지·제거. stdio 로 돌아가려면 `af setup claude-code` 실행 |
+
+로그: `~/Library/Logs/akiflow-mcp.log` (macOS), `journalctl --user -u akiflow-mcp.service -f` (Linux).
+launchd 와 systemd 는 셸 프로필(mise/asdf `PATH`, `XDG_CONFIG_HOME`)을 읽지 않으므로, 서비스는 `af` 를
+절대 경로와 고정된 `AF_CONFIG_DIR` 로 실행합니다.
+
+macOS 에서는 설치할 때 **akiflow-mcp** 이름으로 "백그라운드 항목 추가됨" 알림이 뜨고, 시스템 설정 →
+일반 → 로그인 항목에 나타납니다. 이 서버가 맞습니다. launchd 는
+`~/Library/Application Support/akiflow-toolkit/akiflow-mcp` 라는 작은 스크립트로 `bun af --mcp --http` 를
+실행합니다. 그 화면에서 끄면 로그인 시 서버가 뜨지 않습니다.
+
 요청에는 `Authorization: Bearer <token>` 이 필요합니다. 토큰은 첫 실행 때
 `~/.config/akiflow/mcp-http-token` (권한 0600)에 생성되고, `setup --http` 가 Claude Code 설정에 복사합니다.
 
-Linux 에서 서버를 계속 띄워 두려면 systemd user unit 을 설치합니다.
+서버는 고정된 loopback 포트에서 받습니다. 여러 사용자 계정이 함께 쓰는 머신에서는 다른 계정이 서비스보다
+먼저 7823 포트를 잡고 Claude Code 가 보내는 토큰을 받아 갈 수 있으므로, 그런 곳에서는 stdio
+(`af setup claude-code`)를 쓰세요.
+
+Linux 에서 unit 을 직접 관리하려면 함께 들어 있는 systemd user unit 을 설치합니다.
 
 ```bash
 mkdir -p ~/.config/systemd/user
@@ -173,20 +202,20 @@ user 서비스는 로그아웃하면 멈춥니다. 계속 띄우려면 lingering
 
 ### 운영 팁
 
-공유 HTTP 서버를 systemd 로 돌릴 때 자주 쓰는 명령입니다.
+공유 HTTP 서버를 돌릴 때 자주 쓰는 명령입니다.
 
 | 하고 싶은 것 | 명령 |
 |-------------|------|
-| 살아 있는지 확인 | `systemctl --user is-active akiflow-mcp` |
-| 시작 로그 확인 (`MCP server listening` 줄) | `journalctl --user -u akiflow-mcp -n 20 --no-pager` |
+| 살아 있는지 확인 | `af service status` |
+| 시작 로그 확인 (`MCP server listening` 줄) | `tail -n 20 ~/Library/Logs/akiflow-mcp.log` (macOS), `journalctl --user -u akiflow-mcp -n 20 --no-pager` (Linux) |
 | 인증 상태 확인 | `af auth status` |
-| 새 버전 반영 (npm 설치) | `bun install -g akiflow-toolkit@latest && systemctl --user restart akiflow-mcp` |
-| 소스 변경 반영 (로컬 바이너리, Linux x64) | `bun run build:linux-x64 && systemctl --user restart akiflow-mcp` |
-| 로그아웃 후에도 유지 | `loginctl enable-linger $USER` |
+| 새 버전 반영 (npm 설치) | `bun install -g akiflow-toolkit@latest && af service restart` |
+| 소스 변경 반영 (로컬 바이너리, Linux x64) | `bun run build:linux-x64 && af service restart` |
+| 로그아웃 후에도 유지 (Linux) | `loginctl enable-linger $USER` |
 
 - **로컬 바이너리로 돌린다면 재배포는 바이너리를 다시 빌드해야 합니다.** [로컬 바이너리 등록](#로컬-바이너리-등록)을 따랐다면 unit 은 `~/.local/bin/af` → `dist/af-<platform>` (compiled binary)를 실행합니다. `bun run build` 는 `dist/index.js` 만 바꾸므로 서버에 반영되지 않습니다. 빌드 후 `af ls --help` 처럼 새 옵션이 보이는지로 확인하세요.
 - **파일 위치**: 인증 정보는 `~/.config/akiflow/auth.json`, HTTP Bearer 토큰은 `~/.config/akiflow/mcp-http-token` 입니다. 토큰 파일을 지우면 다음 시작 때 새로 만들어지므로 `af setup claude-code --http` 를 다시 실행해야 합니다.
-- **로그 레벨**: unit 은 `LOG_LEVEL=info` 로 시작 줄을 journal 에 남깁니다. 디버깅할 때는 unit 의 `Environment=LOG_LEVEL=debug` 로 바꾸고 `daemon-reload` 후 재시작합니다.
+- **로그 레벨**: 서비스는 `LOG_LEVEL=info` 로 시작 줄을 로그에 남깁니다. 디버깅할 때는 unit(`Environment=LOG_LEVEL=debug` 후 `daemon-reload`)이나 macOS plist 에서 `debug` 로 바꾸고 재시작합니다. `af service install` 을 다시 실행하면 `info` 로 돌아갑니다.
 - **CLI 인증과 브라우저 로그인은 별개입니다.** `af auth` 로 다시 인증해도 다른 브라우저 세션(예: 브라우저 자동화 도구)이 로그인되지는 않습니다.
 
 ### 인증 확인
@@ -325,14 +354,14 @@ af auth status               # 기대값: source: indexeddb, active
 
 # 5. AI 에디터에 MCP 서버 등록
 af setup claude-code         # → ~/.claude.json (stdio)
-# af setup claude-code --http  # → 공유 HTTP 서버 (`af --mcp --http` 또는 systemd unit 실행)
+# af service install && af setup claude-code --http  # → 모든 세션이 함께 쓰는 HTTP 서버 하나
 # af setup cursor            # → ~/.cursor/mcp.json
 # af setup claude-desktop    # → ~/Library/Application Support/Claude/... (macOS 전용)
 
 # 6. 에디터 재시작 후 도구 호출 시도 (예: "오늘 inbox 보여줘")
 ```
 
-나중에 소스를 고치면 1단계만 다시 실행하면 됩니다. 심볼릭 링크는 새 바이너리를 계속 가리킵니다. 공유 HTTP 서버를 쓰고 있다면 서버도 재시작하세요(`systemctl --user restart akiflow-mcp`).
+나중에 소스를 고치면 1단계만 다시 실행하면 됩니다. 심볼릭 링크는 새 바이너리를 계속 가리킵니다. 공유 HTTP 서버를 쓰고 있다면 서버도 재시작하세요(`af service restart`).
 
 #### 제거
 
@@ -345,9 +374,8 @@ jq 'del(.mcpServers.akiflow)' ~/.claude.json > ~/.claude.json.new && mv ~/.claud
 #   jq 'del(.mcpServers.akiflow)' "$CONFIG" > "$CONFIG".new && mv "$CONFIG".new "$CONFIG"
 
 # 1b. 공유 HTTP 서버를 썼다면
-systemctl --user disable --now akiflow-mcp
-rm -f ~/.config/systemd/user/akiflow-mcp.service ~/.config/akiflow/mcp-http-token
-systemctl --user daemon-reload
+af service uninstall
+rm -f ~/.config/akiflow/mcp-http-token
 
 # 2. PATH 링크 제거
 rm -f ~/.local/bin/af

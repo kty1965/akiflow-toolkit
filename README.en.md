@@ -17,7 +17,7 @@ Unofficial CLI and MCP server for [Akiflow](https://akiflow.com), enabling termi
 - **CLI** (`af`): Task management from terminal — add, list, complete, schedule, projects, calendar
 - **MCP Server**: AI agent integration via Model Context Protocol
   - `af --mcp` — stdio, one server per editor session
-  - `af --mcp --http` — one shared Streamable HTTP server for every session ([details](#shared-mcp-server-http))
+  - `af --mcp --http` — one shared Streamable HTTP server for every session, run at login by `af service install` ([details](#shared-mcp-server-http))
 - **Auto Authentication**: Extracts tokens from browser data (IndexedDB, cookies) on macOS, or opens a Chrome login window via CDP — no manual DevTools copy
 - **Token Auto-Recovery**: refreshes the access token 2 minutes before it expires, keeps a long-running MCP server authenticated while idle, and on a 401 falls back through refresh → disk reload → browser re-extract. Refreshes are serialized across processes (`auth.json.lock`) so the CLI and the MCP server don't refresh at the same time.
 - **Cross-browser**: Chrome, Arc, Brave, Edge, Safari support (macOS)
@@ -34,7 +34,11 @@ Key decisions are documented as Architecture Decision Records (ADRs):
 `akiflow-toolkit` is a CLI for the [Bun](https://bun.sh) runtime only. It does not run on Node.js.
 
 - The published bundle uses Bun native modules such as `bun:sqlite` directly (to parse the Chrome cookie DB).
-- The shebang is pinned to `#!/usr/bin/env bun`.
+- The shebang is `#!/usr/bin/env -S bun --no-env-file --config=/dev/null`.
+  - `af` does not read `.env` or `bunfig.toml` (including its preload scripts) from the folder you run it in, so starting `af` or the stdio MCP server inside a cloned repository does not pull in that repository's code or environment variables.
+  - Pass settings such as `AF_*` as shell environment variables.
+  - The compiled binaries are built with `--no-compile-autoload-dotenv --no-compile-autoload-bunfig` for the same reason.
+  - `env -S` is required. macOS and GNU coreutils 8.30 or later support it.
 - Bun implements most Node.js-compatible APIs, so this costs almost no functionality.
 
 > Node.js support would need a separate migration to `better-sqlite3` (see [docs/tasks/](./docs/tasks/)).
@@ -132,6 +136,8 @@ af auth
 # Use CLI
 af ls
 af add "New task" --today
+af add "Review PR" --description "notes" --link https://github.com/org/repo/pull/1 --json
+echo "long notes" | af add "From stdin" --description -
 
 # Setup MCP for Claude Code (stdio)
 af setup claude-code
@@ -146,18 +152,41 @@ af setup claude-code
 server — one auth keep-alive, one token refresh — across all sessions, run the HTTP mode:
 
 ```bash
-# 1. Run the server (127.0.0.1:7823/mcp; override with AF_MCP_HTTP_PORT)
-af --mcp --http
+# 1. Run the server at login: a launchd agent on macOS, a systemd user unit on Linux
+#    (127.0.0.1:7823/mcp; override with AF_MCP_HTTP_PORT)
+af service install
 
 # 2. Point Claude Code at it (writes { type: "http", url, headers } to ~/.claude.json)
 af setup claude-code --http
 ```
 
+New Claude Code sessions connect to the shared server; sessions that are already open keep
+their own stdio server until you restart them.
+
+| Command | What it does |
+|---------|--------------|
+| `af service status` | Installed? Running? Does the URL answer? |
+| `af service restart` | Restart after upgrading `af` (clients reconnect on their own) |
+| `af service uninstall` | Stop and remove the service. Run `af setup claude-code` to go back to stdio |
+
+Logs: `~/Library/Logs/akiflow-mcp.log` (macOS), `journalctl --user -u akiflow-mcp.service -f` (Linux).
+The service runs `af` with absolute paths and a pinned `AF_CONFIG_DIR`, since launchd and systemd
+do not load your shell profile (mise/asdf `PATH`, `XDG_CONFIG_HOME`).
+
+On macOS, install shows a "Background Items Added" notification for **akiflow-mcp**, and the item
+appears under System Settings → General → Login Items. That is this server: launchd starts it
+through `~/Library/Application Support/akiflow-toolkit/akiflow-mcp`, a small script that runs
+`bun af --mcp --http`. Turning it off there stops the server from starting at login.
+
 Requests must carry `Authorization: Bearer <token>`. The token is generated on first start
 at `~/.config/akiflow/mcp-http-token` (mode 0600) and copied into the Claude Code config by
 `setup --http`.
 
-To keep the server running on Linux, install the systemd user unit:
+The server listens on a fixed loopback port. On a machine shared by several user accounts, another
+account could take port 7823 before the service starts and receive the token that Claude Code sends,
+so use stdio (`af setup claude-code`) there.
+
+To manage the unit by hand on Linux instead, install the bundled systemd user unit:
 
 ```bash
 mkdir -p ~/.config/systemd/user
@@ -174,20 +203,20 @@ User services stop at logout unless lingering is enabled (`loginctl enable-linge
 
 ### Operating tips
 
-Commands you will reach for when running the shared HTTP server under systemd.
+Commands you will reach for when running the shared HTTP server.
 
 | Goal | Command |
 |------|---------|
-| Is it running? | `systemctl --user is-active akiflow-mcp` |
-| Startup log (the `MCP server listening` line) | `journalctl --user -u akiflow-mcp -n 20 --no-pager` |
+| Is it running? | `af service status` |
+| Startup log (the `MCP server listening` line) | `tail -n 20 ~/Library/Logs/akiflow-mcp.log` (macOS), `journalctl --user -u akiflow-mcp -n 20 --no-pager` (Linux) |
 | Auth state | `af auth status` |
-| Pick up a new release (npm install) | `bun install -g akiflow-toolkit@latest && systemctl --user restart akiflow-mcp` |
-| Ship a source change (local binary, Linux x64) | `bun run build:linux-x64 && systemctl --user restart akiflow-mcp` |
-| Keep it running after logout | `loginctl enable-linger $USER` |
+| Pick up a new release (npm install) | `bun install -g akiflow-toolkit@latest && af service restart` |
+| Ship a source change (local binary, Linux x64) | `bun run build:linux-x64 && af service restart` |
+| Keep it running after logout (Linux) | `loginctl enable-linger $USER` |
 
 - **With a local binary, redeploying means rebuilding it.** If you followed [Local binary registration](#local-binary-registration), the unit runs `~/.local/bin/af` → `dist/af-<platform>` (a compiled binary). `bun run build` only rewrites `dist/index.js`, so the server never sees it. After building, confirm with something like `af ls --help` showing the new options.
 - **File locations**: credentials live in `~/.config/akiflow/auth.json`, the HTTP Bearer token in `~/.config/akiflow/mcp-http-token`. Deleting the token file makes the next start generate a new one, so run `af setup claude-code --http` again.
-- **Log level**: the unit sets `LOG_LEVEL=info` so the startup line reaches the journal. To debug, change it to `Environment=LOG_LEVEL=debug`, then `daemon-reload` and restart.
+- **Log level**: the service sets `LOG_LEVEL=info` so the startup line reaches the log. To debug, change it to `debug` in the unit (`Environment=LOG_LEVEL=debug`, then `daemon-reload`) or in the macOS plist, and restart. Running `af service install` again writes `info` back.
 - **CLI auth and browser login are separate.** Re-running `af auth` does not log in any other browser session (for example, a browser automation tool).
 
 ### Verifying authentication
@@ -326,14 +355,14 @@ af auth status               # expect: source: indexeddb, active
 
 # 5. Register the MCP server in your AI editor
 af setup claude-code         # → ~/.claude.json (stdio)
-# af setup claude-code --http  # → shared HTTP server (run `af --mcp --http` or the systemd unit)
+# af service install && af setup claude-code --http  # → one shared HTTP server for all sessions
 # af setup cursor            # → ~/.cursor/mcp.json
 # af setup claude-desktop    # → ~/Library/Application Support/Claude/... (macOS only)
 
 # 6. Restart the editor, then try a tool call (e.g. "show me today's inbox")
 ```
 
-When you edit source code later, only step 1 needs to run again — the symlink keeps pointing at the fresh binary. If you run the shared HTTP server, restart it too (`systemctl --user restart akiflow-mcp`).
+When you edit source code later, only step 1 needs to run again — the symlink keeps pointing at the fresh binary. If you run the shared HTTP server, restart it too (`af service restart`).
 
 #### Uninstall
 
@@ -346,9 +375,8 @@ jq 'del(.mcpServers.akiflow)' ~/.claude.json > ~/.claude.json.new && mv ~/.claud
 #   jq 'del(.mcpServers.akiflow)' "$CONFIG" > "$CONFIG".new && mv "$CONFIG".new "$CONFIG"
 
 # 1b. If you used the shared HTTP server
-systemctl --user disable --now akiflow-mcp
-rm -f ~/.config/systemd/user/akiflow-mcp.service ~/.config/akiflow/mcp-http-token
-systemctl --user daemon-reload
+af service uninstall
+rm -f ~/.config/akiflow/mcp-http-token
 
 # 2. Remove the PATH shim
 rm -f ~/.local/bin/af
