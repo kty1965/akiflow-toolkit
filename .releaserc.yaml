@@ -16,13 +16,13 @@ plugins:
     - npmPublish: true
   - - "@semantic-release/github"
     - assets:
-        - path: dist/af-darwin-arm64
+        - path: release-bin/af-darwin-arm64
           label: "macOS arm64 Binary"
-        - path: dist/af-darwin-x64
+        - path: release-bin/af-darwin-x64
           label: "macOS x64 Binary"
-        - path: dist/af-linux-x64
+        - path: release-bin/af-linux-x64
           label: "Linux x64 Binary"
-        - path: dist/af-linux-arm64
+        - path: release-bin/af-linux-arm64
           label: "Linux arm64 Binary"
   - - "@semantic-release/git"
     - assets:

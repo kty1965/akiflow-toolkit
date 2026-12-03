@@ -11,7 +11,7 @@
     "af": "./dist/index.js"
   },
   "files": [
-    "dist/",
+    "dist/index.js",
     "README.md",
     "README.en.md",
     "LICENSE"
