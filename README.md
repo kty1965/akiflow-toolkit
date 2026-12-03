@@ -47,7 +47,7 @@
 
 ### 사전 준비
 
-Bun 1.1+ 설치:
+Bun 1.4+ 설치:
 ```bash
 # macOS / Linux
 curl -fsSL https://bun.sh/install | bash
@@ -67,9 +67,9 @@ af --help
 
 | 플랫폼 | 런타임 | CLI | MCP 서버 | 자동 인증 (브라우저) | 상태 |
 |--------|--------|-----|----------|---------------------|------|
-| **macOS** (arm64/x64) | Bun 1.1+ | ✅ | ✅ | ✅ Chrome/Arc/Brave/Edge/Safari | **전체 지원** |
-| **Linux** (x64/arm64) | Bun 1.1+ | ✅ | ✅ | ⚠️ CDP 로그인 창 (쿠키 추출 없음) | **부분 지원** — [docs/tasks/linux-support.md](./docs/tasks/linux-support.md) 참고 |
-| **Windows** (x64) | Bun 1.1+ | ✅ | ✅ | ❌ (`af auth --manual` 만 가능) | **부분 지원** — [docs/tasks/windows-support.md](./docs/tasks/windows-support.md) 참고 |
+| **macOS** (arm64/x64) | Bun 1.4+ | ✅ | ✅ | ✅ Chrome/Arc/Brave/Edge/Safari | **전체 지원** |
+| **Linux** (x64/arm64) | Bun 1.4+ | ✅ | ✅ | ⚠️ CDP 로그인 창 (쿠키 추출 없음) | **부분 지원** — [docs/tasks/linux-support.md](./docs/tasks/linux-support.md) 참고 |
+| **Windows** (x64) | Bun 1.4+ | ✅ | ✅ | ❌ (`af auth --manual` 만 가능) | **부분 지원** — [docs/tasks/windows-support.md](./docs/tasks/windows-support.md) 참고 |
 
 ### macOS
 
@@ -285,7 +285,7 @@ bun run src/index.ts auth status                          # source: indexeddb �
 
 ### 사전 준비
 
-- [Bun](https://bun.sh) >= 1.1.0
+- [Bun](https://bun.sh) >= 1.4.0
 - [pre-commit](https://pre-commit.com) (`brew install pre-commit` 또는 `pip install pre-commit`)
 
 ### 설정

@@ -47,7 +47,7 @@ Key decisions are documented as Architecture Decision Records (ADRs):
 
 ### Prerequisites
 
-Install Bun 1.1+:
+Install Bun 1.4+:
 ```bash
 # macOS / Linux
 curl -fsSL https://bun.sh/install | bash
@@ -67,9 +67,9 @@ af --help
 
 | Platform | Runtime | CLI core | MCP server | Auto auth (browser) | Status |
 |----------|---------|----------|-----------|---------------------|--------|
-| **macOS** (arm64/x64) | Bun 1.1+ | ✅ | ✅ | ✅ Chrome/Arc/Brave/Edge/Safari | **Fully supported** |
-| **Linux** (x64/arm64) | Bun 1.1+ | ✅ | ✅ | ⚠️ CDP login window (no cookie extraction) | **Partial** — see [docs/tasks/linux-support.en.md](./docs/tasks/linux-support.en.md) |
-| **Windows** (x64) | Bun 1.1+ | ✅ | ✅ | ❌ (`af auth --manual` only) | **Partial** — see [docs/tasks/windows-support.en.md](./docs/tasks/windows-support.en.md) |
+| **macOS** (arm64/x64) | Bun 1.4+ | ✅ | ✅ | ✅ Chrome/Arc/Brave/Edge/Safari | **Fully supported** |
+| **Linux** (x64/arm64) | Bun 1.4+ | ✅ | ✅ | ⚠️ CDP login window (no cookie extraction) | **Partial** — see [docs/tasks/linux-support.en.md](./docs/tasks/linux-support.en.md) |
+| **Windows** (x64) | Bun 1.4+ | ✅ | ✅ | ❌ (`af auth --manual` only) | **Partial** — see [docs/tasks/windows-support.en.md](./docs/tasks/windows-support.en.md) |
 
 ### macOS
 
@@ -286,7 +286,7 @@ bun run src/index.ts auth status                          # expect source: index
 
 ### Prerequisites
 
-- [Bun](https://bun.sh) >= 1.1.0
+- [Bun](https://bun.sh) >= 1.4.0
 - [pre-commit](https://pre-commit.com) (`brew install pre-commit` or `pip install pre-commit`)
 
 ### Setup

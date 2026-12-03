@@ -5,8 +5,10 @@ import { join } from "node:path";
 import { composeApp } from "@composition";
 import { createNonce, MCP_AUTH_CHALLENGE_PATH } from "@mcp/http-auth.ts";
 import {
+  bunVersionWarning,
   createMcpHttpHandler,
   MCP_HTTP_IDLE_TIMEOUT_SECONDS,
+  MCP_HTTP_MIN_BUN_VERSION,
   MCP_HTTP_PATH,
   MCP_HTTP_PRE_AUTH_TIMEOUT_SECONDS,
 } from "@mcp/http-server.ts";
@@ -168,6 +170,17 @@ describe("MCP HTTP server", () => {
 
       // Then
       expect(result).toEqual({ status: 401, set: [1] });
+    });
+  });
+
+  describe("bunVersionWarning", () => {
+    test("warns on a Bun below the tested floor and stays quiet from it on", () => {
+      // Given/When/Then
+      expect(bunVersionWarning("1.3.9")).toContain(`Bun >= ${MCP_HTTP_MIN_BUN_VERSION} (running 1.3.9)`);
+      expect(bunVersionWarning("1.1.0")).not.toBeNull();
+      expect(bunVersionWarning("1.4.0")).toBeNull();
+      expect(bunVersionWarning("1.4.5")).toBeNull();
+      expect(bunVersionWarning("2.0.0")).toBeNull();
     });
   });
 
