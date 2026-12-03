@@ -12,6 +12,7 @@ import {
 import { CdpConnection, type CdpPipe } from "@adapters/browser/cdp-pipe.ts";
 import { BrowserDataError } from "@core/errors/index.ts";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
+import type { ExtractedToken } from "@core/types.ts";
 
 // --- Test doubles ---------------------------------------------------------
 
@@ -803,6 +804,71 @@ describe("login", () => {
     expect(validateTokenFn).toHaveBeenCalledTimes(1);
     expect(child.pipe.closed).toBe(true);
     expect(child.killed).toBe(true);
+  });
+
+  describe("only Akiflow https origins can hand over a token", () => {
+    /**
+     * Emits a finished JSON response on a token path and answers its body
+     * request if the launcher asks for one. Returns whether it asked.
+     */
+    async function serveTokenResponse(
+      pipe: FakeBrowserPipe,
+      sessionId: string,
+      requestId: string,
+      url: string,
+      accessToken: string,
+    ): Promise<boolean> {
+      pipe.emitSession(sessionId, {
+        method: "Network.responseReceived",
+        params: { requestId, response: { url, mimeType: "application/json" } },
+      });
+      pipe.emitSession(sessionId, { method: "Network.loadingFinished", params: { requestId } });
+      for (let i = 0; i < 10; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+        const cmd = pipe.sent.find(
+          (m) =>
+            m.sessionId === sessionId && m.method === "Network.getResponseBody" && m.params?.requestId === requestId,
+        );
+        if (cmd?.id !== undefined) {
+          const body = JSON.stringify({ access_token: accessToken });
+          pipe.emitSession(sessionId, { id: cmd.id, result: { body, base64Encoded: false } });
+          return true;
+        }
+      }
+      return false;
+    }
+
+    test.each([
+      "https://evil.example/oauth/token",
+      "https://akiflow.com.evil.net/oauth/token",
+      "http://web.akiflow.com/oauth/token",
+    ])("ignores an access_token served by %s and captures the one from web.akiflow.com", async (hostileUrl) => {
+      // Given: the login tab first receives the attacker's token from a non-Akiflow or plain-http origin
+      const child = new FakeChildProcess();
+      const validateTokenFn = mock(async (_token: ExtractedToken) => true);
+      const login = makePipeLogin(child, { validateTokenFn });
+      const promise = login.login();
+      const sessionId = await child.pipe.waitForAttach();
+      await child.pipe.waitForSessionCommand(sessionId, "Network.enable");
+
+      // When: the hostile response arrives before the real one
+      const hostileRead = await serveTokenResponse(child.pipe, sessionId, "evil", hostileUrl, "ATTACKER");
+      const realRead = await serveTokenResponse(
+        child.pipe,
+        sessionId,
+        "real",
+        "https://web.akiflow.com/api/session",
+        "VICTIM",
+      );
+
+      // Then: the hostile body is never fetched, and only the real token is validated and returned
+      const token = await promise;
+      expect(hostileRead).toBe(false);
+      expect(realRead).toBe(true);
+      expect(token?.accessToken).toBe("VICTIM");
+      expect(validateTokenFn).toHaveBeenCalledTimes(1);
+      expect(validateTokenFn.mock.calls[0]?.[0].accessToken).toBe("VICTIM");
+    });
   });
 
   test("accepts token when validateTokenFn returns true", async () => {

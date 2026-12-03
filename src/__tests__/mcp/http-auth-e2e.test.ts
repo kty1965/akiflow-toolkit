@@ -16,7 +16,12 @@ import {
   parseLoopbackServerUrl,
   requestAuthHeader,
 } from "@mcp/http-auth-client.ts";
-import { createMcpHttpHandler, listenMcpHttp, MCP_HTTP_PATH } from "@mcp/http-server.ts";
+import {
+  createMcpHttpHandler,
+  listenMcpHttp,
+  MCP_HTTP_MAX_REQUEST_BODY_BYTES,
+  MCP_HTTP_PATH,
+} from "@mcp/http-server.ts";
 import { readOrCreateHttpToken } from "@mcp/http-token.ts";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -344,6 +349,110 @@ describe("HTTP server identity (ADR-0022) end to end", () => {
       } finally {
         await squatter.stop(true);
       }
+    });
+  });
+
+  describe("request body caps", () => {
+    /** A pull-driven body of `totalBytes`, recording how much the client actually sent. */
+    function countingBody(totalBytes: number, chunkBytes: number) {
+      let pulled = 0;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (pulled >= totalBytes) {
+            controller.close();
+            return;
+          }
+          pulled += chunkBytes;
+          controller.enqueue(new Uint8Array(chunkBytes).fill(0x20));
+        },
+      });
+      return { body, pulled: () => pulled };
+    }
+
+    function postChallengeStream(body: ReadableStream<Uint8Array>): Promise<Response> {
+      return fetch(new URL(MCP_AUTH_CHALLENGE_PATH, url), { method: "POST", body, duplex: "half" } as RequestInit);
+    }
+
+    test("the challenge refuses a chunked body over 1 KiB without reading it to the end", async () => {
+      // Given: an 8 MiB challenge body sent chunked, so there is no Content-Length to check
+      const { body, pulled } = countingBody(8 * 1024 * 1024, 1024);
+
+      // When
+      const res = await postChallengeStream(body);
+
+      // Then: 413, and the server stopped reading long before the server-wide cap
+      expect(res.status).toBe(413);
+      expect(pulled()).toBeLessThan(MCP_HTTP_MAX_REQUEST_BODY_BYTES / 4);
+    });
+
+    test("the challenge still answers a nonce sent chunked", async () => {
+      // Given: a valid challenge streamed without Content-Length
+      const nonce = createNonce();
+      const bytes = new TextEncoder().encode(JSON.stringify({ nonce }));
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(bytes.slice(0, 20));
+          controller.enqueue(bytes.slice(20));
+          controller.close();
+        },
+      });
+
+      // When
+      const res = await postChallengeStream(body);
+
+      // Then
+      expect(res.status).toBe(200);
+      expect(((await res.json()) as { proof: string }).proof).toBe(serverProof(token, nonce));
+    });
+
+    function toolsListBody(totalBytes: number): string {
+      const envelope = (pad: string) =>
+        JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: { _meta: { pad } } });
+      return envelope("x".repeat(totalBytes - envelope("").length));
+    }
+
+    function postMcpBody(body: string): Promise<Response> {
+      return fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body,
+      });
+    }
+
+    test("an authorized MCP request just under the server-wide cap is served", async () => {
+      // Given: a tool request padded to the cap, standing in for a call with very long notes
+      const body = toolsListBody(MCP_HTTP_MAX_REQUEST_BODY_BYTES);
+
+      // When
+      const res = await postMcpBody(body);
+
+      // Then
+      expect(res.status).toBe(200);
+      const reply = (await res.json()) as { result?: { tools?: Array<{ name: string }> } };
+      expect(reply.result?.tools?.map((t) => t.name)).toContain("get_tasks");
+    });
+
+    test("an authorized MCP request over the server-wide cap gets 413", async () => {
+      // Given: the same request one byte over the cap
+      const body = toolsListBody(MCP_HTTP_MAX_REQUEST_BODY_BYTES + 1);
+
+      // When/Then
+      expect((await postMcpBody(body)).status).toBe(413);
+    });
+
+    test("the server refuses a declared body over the cap before any route runs", async () => {
+      // Given: an unauthenticated POST whose Content-Length is over the cap
+      const body = "x".repeat(MCP_HTTP_MAX_REQUEST_BODY_BYTES + 1);
+
+      // When
+      const res = await fetch(url, { method: "POST", body });
+
+      // Then: 413 from the server itself, not the 401 the /mcp route would answer
+      expect(res.status).toBe(413);
     });
   });
 

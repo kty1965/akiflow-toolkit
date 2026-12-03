@@ -25,6 +25,7 @@ import type {
   UpdateTaskPayload,
   UpdateTimeSlotInput,
 } from "@core/types.ts";
+import { oneLine } from "@core/utils/sanitize-text.ts";
 import {
   asDataArray,
   eventOccursOnDate,
@@ -236,7 +237,7 @@ export class AkiflowHttpAdapter implements AkiflowHttpPort {
       throw new ApiSchemaError(`createEvent: calendar ${input.calendarId} not found — call get_calendars first`);
     }
     if (calendar.readOnly) {
-      throw new ApiSchemaError(`createEvent: calendar "${calendar.name}" is read-only`);
+      throw new ApiSchemaError(`createEvent: calendar ${JSON.stringify(oneLine(calendar.name))} is read-only`);
     }
 
     const allDay = input.allDay ?? false;
@@ -311,7 +312,7 @@ export class AkiflowHttpAdapter implements AkiflowHttpPort {
       throw new ApiSchemaError(`updateEvent: calendar ${input.calendarId} not found — call get_calendars first`);
     }
     if (calendar.readOnly) {
-      throw new ApiSchemaError(`updateEvent: calendar "${calendar.name}" is read-only`);
+      throw new ApiSchemaError(`updateEvent: calendar ${JSON.stringify(oneLine(calendar.name))} is read-only`);
     }
 
     const toUtc = (s: string) => `${new Date(s).toISOString().slice(0, 19)}.000Z`;
@@ -352,7 +353,7 @@ export class AkiflowHttpAdapter implements AkiflowHttpPort {
       throw new ApiSchemaError(`deleteEvent: calendar ${calendarId} not found — call get_calendars first`);
     }
     if (calendar.readOnly) {
-      throw new ApiSchemaError(`deleteEvent: calendar "${calendar.name}" is read-only`);
+      throw new ApiSchemaError(`deleteEvent: calendar ${JSON.stringify(oneLine(calendar.name))} is read-only`);
     }
 
     const rawEvent = {

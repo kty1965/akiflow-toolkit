@@ -75,6 +75,17 @@ function isAkiflowPageUrl(url: string | null): boolean {
   }
 }
 
+// validateTokenFn only proves a token works, so a token any other origin
+// serves on the login tab (an attacker's own account) would pass it.
+function isAkiflowTokenSource(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" && isAkiflowHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 // --- Injection-friendly minimal interfaces --------------------------------
 
 export interface CdpWebSocketEvent {
@@ -482,12 +493,14 @@ export class CdpBrowserLogin {
           const response = readObject(params, "response");
           const url = readString(response, "url") ?? "";
           const mimeType = readString(response, "mimeType") ?? "";
+          if (!isAkiflowTokenSource(url)) return;
           // Known endpoints are a fast-path hint, not a gate: any JSON response
-          // is a candidate, since we can't be sure which endpoint the SPA uses
-          // for a first-time (no prior refresh_token) login exchange. A
-          // response only ever resolves the promise if its body actually
-          // parses into a token shape (parseTokenBody) — false positives here
-          // just get silently discarded below, so this stays safe to widen.
+          // from an Akiflow https origin is a candidate, since we can't be sure
+          // which endpoint the SPA uses for a first-time (no prior
+          // refresh_token) login exchange. A response only ever resolves the
+          // promise if its body actually parses into a token shape
+          // (parseTokenBody) — false positives here just get silently
+          // discarded below, so the path match stays safe to widen.
           const isCandidate = TOKEN_URL_PATTERNS.some((p) => url.includes(p)) || mimeType.includes("json");
           if (requestId && isCandidate) {
             trackedRequests.set(requestId, url);

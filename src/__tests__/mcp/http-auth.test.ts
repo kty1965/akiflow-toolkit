@@ -250,4 +250,77 @@ describe("answerAuthChallenge", () => {
     const big = JSON.stringify({ nonce: createNonce(), pad: "x".repeat(2048) });
     expect((await answerAuthChallenge(challenge({ method: "POST", body: big }), TOKEN)).status).toBe(413);
   });
+
+  describe("bodies without Content-Length", () => {
+    const CHUNK_BYTES = 256;
+
+    /** A pull-driven body that records how many bytes the handler asked for. */
+    function countingBody(chunks: Uint8Array[]): { body: ReadableStream<Uint8Array>; pulled: () => number } {
+      let pulled = 0;
+      let next = 0;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          const chunk = chunks[next++];
+          if (!chunk) {
+            controller.close();
+            return;
+          }
+          pulled += chunk.byteLength;
+          controller.enqueue(chunk);
+        },
+      });
+      return { body, pulled: () => pulled };
+    }
+
+    function streamed(body: ReadableStream<Uint8Array>): Request {
+      return challenge({ method: "POST", body, duplex: "half" } as RequestInit);
+    }
+
+    test("stops reading a chunked body once it passes 1 KiB", async () => {
+      // Given: a 1 MiB body streamed in 256-byte chunks, with no Content-Length
+      const chunks = Array.from({ length: 4096 }, () => new Uint8Array(CHUNK_BYTES).fill(0x20));
+      const { body, pulled } = countingBody(chunks);
+      const req = streamed(body);
+      expect(req.headers.get("content-length")).toBeNull();
+
+      // When
+      const res = await answerAuthChallenge(req, TOKEN);
+
+      // Then: refused after about 1 KiB, not after buffering the whole body
+      expect(res.status).toBe(413);
+      expect(pulled()).toBeLessThanOrEqual(1024 + 2 * CHUNK_BYTES);
+    });
+
+    test("still answers a nonce that arrives in several chunks", async () => {
+      // Given: a valid challenge split across chunk boundaries
+      const nonce = createNonce();
+      const bytes = new TextEncoder().encode(JSON.stringify({ nonce }));
+      const { body } = countingBody([bytes.slice(0, 10), bytes.slice(10, 30), bytes.slice(30)]);
+
+      // When
+      const res = await answerAuthChallenge(streamed(body), TOKEN);
+
+      // Then
+      expect(res.status).toBe(200);
+      expect(verifyServerProof(TOKEN, nonce, ((await res.json()) as { proof: string }).proof)).toBe(true);
+    });
+
+    test("answers 400 when the body stream fails mid-read", async () => {
+      // Given: a client that hangs up after the first chunk
+      let sent = false;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (sent) {
+            controller.error(new Error("connection reset"));
+            return;
+          }
+          sent = true;
+          controller.enqueue(new TextEncoder().encode('{"nonce":"'));
+        },
+      });
+
+      // When/Then
+      expect((await answerAuthChallenge(streamed(body), TOKEN)).status).toBe(400);
+    });
+  });
 });
