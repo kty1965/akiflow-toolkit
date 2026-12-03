@@ -1,8 +1,8 @@
 ---
 title: "ADR-0011: 의존성 주입 — 수동 DI + Composition Root"
 createdAt: 2026-04-15T19:00:00+09:00
-updatedAt: 2026-04-15T19:00:00+09:00
-version: "1.0.0"
+updatedAt: 2026-12-03T16:22:09+09:00
+version: "1.1.0"
 type: artifact
 status: accepted
 date: 2026-04-15
@@ -83,7 +83,7 @@ export function composeApp(): AppComponents {
     new ChromeCookieReader(logger),
     // Safari, etc.
   ];
-  const cdpBrowser = new CdpBrowser(config.cdpPort, logger);
+  const cdpBrowser = new CdpBrowser(logger);
 
   // HTTP
   const http = new AkiflowHttpAdapter(config.apiBaseUrl, logger);

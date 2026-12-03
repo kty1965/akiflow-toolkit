@@ -6,7 +6,6 @@ export interface ConfigPort {
   cacheTtlSeconds(): number;
   apiBaseUrl(): string;
   authBaseUrl(): string;
-  cdpPort(): number;
   configDir(): string;
   cacheDir(): string;
 }

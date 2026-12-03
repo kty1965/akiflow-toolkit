@@ -12,7 +12,6 @@ describe("loadConfig", () => {
     expect(config.logFormat).toBe("text");
     expect(config.apiBaseUrl).toBe("https://api.akiflow.com");
     expect(config.authBaseUrl).toBe("https://web.akiflow.com");
-    expect(config.cdpPort).toBe(9222);
     expect(config.cacheTtlSeconds).toBe(30);
   });
 
@@ -84,19 +83,21 @@ describe("loadConfig", () => {
   });
 
   test("parses numeric env vars and falls back on invalid values", () => {
-    // Given: valid and invalid numeric overrides
-    const config = loadConfig({
-      env: {
-        HOME: "/home/tester",
-        AF_CDP_PORT: "9999",
-        AF_CACHE_TTL_SECONDS: "not-a-number",
-      },
-      argv: ["bun"],
-    });
+    // Given: a valid and an invalid numeric override
+    const valid = loadConfig({ env: { HOME: "/home/tester", AF_CACHE_TTL_SECONDS: "120" }, argv: ["bun"] });
+    const invalid = loadConfig({ env: { HOME: "/home/tester", AF_CACHE_TTL_SECONDS: "not-a-number" }, argv: ["bun"] });
 
     // Then: valid value is kept; invalid falls back to default
-    expect(config.cdpPort).toBe(9999);
-    expect(config.cacheTtlSeconds).toBe(30);
+    expect(valid.cacheTtlSeconds).toBe(120);
+    expect(invalid.cacheTtlSeconds).toBe(30);
+  });
+
+  test("has no CDP debugging port setting (login drives Chrome over a pipe)", () => {
+    // Given: a leftover AF_CDP_PORT from an older setup
+    const config = loadConfig({ env: { HOME: "/home/tester", AF_CDP_PORT: "9999" }, argv: ["bun"] });
+
+    // Then: it is ignored and no port is exposed on the config
+    expect("cdpPort" in config).toBe(false);
   });
 
   test("returned config is frozen (immutable)", () => {

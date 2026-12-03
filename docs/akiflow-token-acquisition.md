@@ -1,8 +1,8 @@
 ---
 title: "Akiflow Token Acquisition Flow"
 createdAt: 2026-04-19T22:30:00+09:00
-updatedAt: 2026-11-10T07:41:50+09:00
-version: "1.0.1"
+updatedAt: 2026-12-03T16:22:09+09:00
+version: "1.1.0"
 type: artifact
 tags:
   - auth
@@ -288,7 +288,9 @@ REFRESH_RE = /def50200[a-f0-9]{200,}/
 | `src/adapters/browser/indexeddb-reader.ts` | leveldb 패턴 매칭 reader |
 | `src/adapters/browser/chrome-cookie.ts` | Cookie DB reader (⚠ misattribution bug) |
 | `src/adapters/browser/safari-cookie.ts` | Safari binary cookies parser |
-| `src/adapters/browser/cdp-launcher.ts` | CDP login (기능은 있으나 wiring 미완) |
+| `src/adapters/browser/cdp-launcher.ts` | CDP login — Chrome을 `--remote-debugging-pipe`로 띄워 로그인 페이지에 attach (TCP 디버깅 포트·`--remote-allow-origins` 없음). Bun ≥ 1.4.0 필요 (`socket-fd` stdio) — 그 이하에서는 실행을 거부하고 `af auth --manual` 안내 |
+| `src/adapters/browser/cdp-pipe.ts` | CDP pipe 전송 — fd 3(→Chrome)/fd 4(←Chrome) NUL 구분 JSON, flatten session 라우팅 |
+| `~/.config/akiflow/cdp-profile/` | CDP 로그인 전용 Chrome 프로필 (세션 유지) |
 | `src/adapters/http/token-refresh.ts` | `/oauth/refreshToken` POST |
 | `src/adapters/http/akiflow-api.ts` | REST API adapter (`api.akiflow.com`) |
 

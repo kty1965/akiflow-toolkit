@@ -1,8 +1,8 @@
 ---
 title: "ADR-0012: 설정 관리 — 계층적 환경변수 + XDG 파일"
 createdAt: 2026-04-15T19:00:00+09:00
-updatedAt: 2026-04-15T19:00:00+09:00
-version: "1.0.0"
+updatedAt: 2026-12-03T16:22:09+09:00
+version: "1.1.0"
 type: artifact
 status: accepted
 date: 2026-04-15
@@ -23,7 +23,7 @@ tags:
 
 ## Context and Problem Statement
 
-본 프로젝트는 설정 값이 다양하다: 토큰 저장 위치, 로그 레벨, API 엔드포인트(디버그용 override), 캐시 TTL, CDP 포트 등. 이들을 어떻게 우선순위를 두고 관리할지, 민감한 값(refresh_token)은 어떻게 보관할지 결정이 필요하다.
+본 프로젝트는 설정 값이 다양하다: 토큰 저장 위치, 로그 레벨, API 엔드포인트(디버그용 override), 캐시 TTL 등. 이들을 어떻게 우선순위를 두고 관리할지, 민감한 값(refresh_token)은 어떻게 보관할지 결정이 필요하다.
 
 ## Decision Drivers
 
@@ -63,13 +63,14 @@ tags:
 | `AF_CACHE_DIR` | `$XDG_CACHE_HOME/akiflow` 또는 `~/.cache/akiflow` | 캐시 디렉토리 |
 | `AF_API_BASE_URL` | `https://api.akiflow.com` | API 엔드포인트 (디버그용 override) |
 | `AF_AUTH_BASE_URL` | `https://web.akiflow.com` | OAuth 엔드포인트 |
-| `AF_CDP_PORT` | `9222` | CDP 디버깅 포트 |
 | `AF_CACHE_TTL_SECONDS` | `30` | 캐시 신선도 |
 | `LOG_LEVEL` | `info` (CLI) / `warn` (MCP) | 로그 레벨 (ADR-0009) |
 | `LOG_FORMAT` | `text` | `text` 또는 `json` |
 | `NO_COLOR` | (unset) | `1` 설정 시 컬러 비활성 |
 | `AF_DEBUG` | (unset) | `1` → `LOG_LEVEL=debug` 단축 |
 | `AKIFLOW_REFRESH_TOKEN` | (unset) | 수동 인증 모드 (ADR-0003 단계 4) |
+
+CDP 로그인은 Chrome을 `--remote-debugging-pipe`(fd 3/4)로 제어하므로 디버깅 포트 설정이 없다. 예전의 `AF_CDP_PORT`는 무시된다.
 
 **규칙**:
 - 일반 설정은 `AF_` prefix (짧고 명확)
@@ -116,7 +117,6 @@ export interface ConfigPort {
   cacheTtlSeconds(): number;
   apiBaseUrl(): string;
   authBaseUrl(): string;
-  cdpPort(): number;
   configDir(): string;
   cacheDir(): string;
 }
@@ -182,7 +182,7 @@ af config --show
 - **관련 TASK**:
   - TASK-03 (storage.ts — XDG 기반)
   - TASK-08 (cache.ts — `AF_CACHE_DIR`, `AF_CACHE_TTL_SECONDS`)
-  - TASK-18 (cdp.ts — `AF_CDP_PORT`)
+  - TASK-18 (cdp-launcher.ts — 포트 설정 없음, `--remote-debugging-pipe`)
   - TASK-22 (docs/CONFIGURATION.md)
 - **Fitness Function (제안)**:
   - `af config --show` 출력에 모든 설정 + 소스 표시

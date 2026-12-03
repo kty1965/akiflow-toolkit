@@ -3,13 +3,13 @@ import {
   CdpBrowserLogin,
   type CdpBrowserLoginOptions,
   type CdpChildProcess,
-  type CdpFetchResponse,
   type CdpWebSocketEvent,
   type CdpWebSocketEventName,
   type MinimalWebSocket,
   parseTokenBody,
   pickStoredAccountToken,
 } from "@adapters/browser/cdp-launcher.ts";
+import { CdpConnection, type CdpPipe } from "@adapters/browser/cdp-pipe.ts";
 import { BrowserDataError } from "@core/errors/index.ts";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
 
@@ -25,7 +25,111 @@ function silentLogger(): LoggerPort {
   };
 }
 
+interface WireMessage {
+  id?: number;
+  method?: string;
+  params?: Record<string, unknown>;
+  sessionId?: string;
+}
+
+interface FakeTarget {
+  targetId: string;
+  type: string;
+  url: string;
+}
+
+/**
+ * Plays Chrome's side of --remote-debugging-pipe: answers the browser-level
+ * Target.* commands and records everything sent to attached page sessions.
+ */
+class FakeBrowserPipe implements CdpPipe {
+  readonly sent: WireMessage[] = [];
+  readonly attachedSessions: string[] = [];
+  targets: FakeTarget[] = [{ targetId: "page-1", type: "page", url: "https://web.akiflow.com/auth/login" }];
+  closed = false;
+  private readonly messageHandlers: Array<(message: string) => void> = [];
+  private readonly closeHandlers: Array<() => void> = [];
+
+  send(message: string): void {
+    const msg = JSON.parse(message) as WireMessage;
+    this.sent.push(msg);
+    if (msg.sessionId || msg.id === undefined) return;
+    if (msg.method === "Browser.getVersion") {
+      this.reply(msg.id, { product: "HeadlessChrome/158.0.0.0" });
+    } else if (msg.method === "Target.getTargets") {
+      this.reply(msg.id, { targetInfos: this.targets });
+    } else if (msg.method === "Target.attachToTarget") {
+      const sessionId = `session-${this.attachedSessions.length + 1}`;
+      this.attachedSessions.push(sessionId);
+      this.reply(msg.id, { sessionId });
+    } else {
+      this.reply(msg.id, {});
+    }
+  }
+
+  onMessage(handler: (message: string) => void): void {
+    this.messageHandlers.push(handler);
+  }
+
+  onClose(handler: () => void): void {
+    this.closeHandlers.push(handler);
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+
+  // Test helpers
+  deliver(payload: unknown): void {
+    queueMicrotask(() => {
+      for (const h of this.messageHandlers) h(JSON.stringify(payload));
+    });
+  }
+
+  reply(id: number, result: unknown): void {
+    this.deliver({ id, result });
+  }
+
+  emitSession(sessionId: string, payload: Record<string, unknown>): void {
+    this.deliver({ ...payload, sessionId });
+  }
+
+  detach(sessionId: string): void {
+    this.deliver({ method: "Target.detachedFromTarget", params: { sessionId, targetId: "page-1" } });
+  }
+
+  exit(): void {
+    this.closed = true;
+    for (const h of this.closeHandlers) h();
+  }
+
+  attachedTargetIds(): unknown[] {
+    return this.sent.filter((m) => m.method === "Target.attachToTarget").map((m) => m.params?.targetId);
+  }
+
+  async waitForAttach(n = 1): Promise<string> {
+    for (let i = 0; i < 200; i++) {
+      if (this.attachedSessions.length >= n) return this.attachedSessions[n - 1];
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    throw new Error(`page session #${n} was never attached over the pipe`);
+  }
+
+  async waitForSessionCommand(sessionId: string, method: string): Promise<WireMessage & { id: number }> {
+    for (let i = 0; i < 200; i++) {
+      for (let j = this.sent.length - 1; j >= 0; j--) {
+        const m = this.sent[j];
+        if (m.sessionId === sessionId && m.method === method && m.id !== undefined)
+          return m as WireMessage & { id: number };
+      }
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    throw new Error(`${method} was never sent to ${sessionId}`);
+  }
+}
+
 class FakeChildProcess implements CdpChildProcess {
+  readonly pipe = new FakeBrowserPipe();
   killed = false;
   killSignal: NodeJS.Signals | number | undefined;
   kill(signal?: NodeJS.Signals | number): boolean {
@@ -75,61 +179,53 @@ class FakeWebSocket implements MinimalWebSocket {
 }
 
 interface MakeOptionsOverrides {
-  port?: number;
   loginTimeoutMs?: number;
   discoveryTimeoutMs?: number;
   storagePollIntervalMs?: number;
   chromePath?: string;
   spawnFn?: CdpBrowserLoginOptions["spawnFn"];
-  fetchFn?: CdpBrowserLoginOptions["fetchFn"];
-  createWebSocketFn?: CdpBrowserLoginOptions["createWebSocketFn"];
   existsFn?: CdpBrowserLoginOptions["existsFn"];
   whichFn?: CdpBrowserLoginOptions["whichFn"];
   platform?: NodeJS.Platform;
+  validateTokenFn?: CdpBrowserLoginOptions["validateTokenFn"];
 }
 
 function makeLogin(overrides: MakeOptionsOverrides = {}): CdpBrowserLogin {
   return new CdpBrowserLogin({
     logger: silentLogger(),
     userDataDir: "/tmp/akiflow-test-profile",
-    port: overrides.port ?? 9999,
     chromePath: overrides.chromePath,
     loginTimeoutMs: overrides.loginTimeoutMs ?? 1_000,
     discoveryTimeoutMs: overrides.discoveryTimeoutMs ?? 200,
     storagePollIntervalMs: overrides.storagePollIntervalMs,
     spawnFn: overrides.spawnFn,
-    fetchFn: overrides.fetchFn,
-    createWebSocketFn: overrides.createWebSocketFn,
     existsFn: overrides.existsFn,
     whichFn: overrides.whichFn,
     platform: overrides.platform,
+    validateTokenFn: overrides.validateTokenFn,
   });
 }
 
-/**
- * A fetchFn that answers both discovery endpoints `login()` polls: the
- * browser-level `/json/version` (Browser identity + port-squat check) and
- * the page-level `/json/list` (the actual target `waitForLogin()` attaches
- * to, since the browser-level socket can't receive Network.* events).
- */
-function makeDiscoveryFetchFn(port: number, browserId = "Chrome/122.0.6261.94") {
-  return mock(async (url: string): Promise<CdpFetchResponse> => {
-    if (url.endsWith("/json/list")) {
-      return {
-        ok: true,
-        json: async () => [{ type: "page", webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/p1` }],
-      };
-    }
-    return {
-      ok: true,
-      json: async () => ({ Browser: browserId, webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/x` }),
-    };
-  });
+const CHROME_PATH = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+
+function makePipeLogin(child: FakeChildProcess, overrides: MakeOptionsOverrides = {}): CdpBrowserLogin {
+  return makeLogin({ chromePath: CHROME_PATH, platform: "darwin", spawnFn: mock(() => child), ...overrides });
 }
 
-function fakeJwt(exp: number): string {
+async function deliverNetworkToken(pipe: FakeBrowserPipe, sessionId: string, body: unknown): Promise<void> {
+  await pipe.waitForSessionCommand(sessionId, "Network.enable");
+  pipe.emitSession(sessionId, {
+    method: "Network.responseReceived",
+    params: { requestId: "r1", response: { url: "https://api.akiflow.com/user/me" } },
+  });
+  pipe.emitSession(sessionId, { method: "Network.loadingFinished", params: { requestId: "r1" } });
+  const cmd = await pipe.waitForSessionCommand(sessionId, "Network.getResponseBody");
+  pipe.emitSession(sessionId, { id: cmd.id, result: { body: JSON.stringify(body), base64Encoded: false } });
+}
+
+function fakeJwt(exp: number, sub = "victim"): string {
   const header = Buffer.from(JSON.stringify({ alg: "none" }), "utf-8").toString("base64url");
-  const payload = Buffer.from(JSON.stringify({ aud: "10", exp }), "utf-8").toString("base64url");
+  const payload = Buffer.from(JSON.stringify({ aud: "10", sub, exp }), "utf-8").toString("base64url");
   return `${header}.${payload}.sig`;
 }
 
@@ -214,8 +310,8 @@ describe("findChromePath", () => {
 // --- launchChrome ---------------------------------------------------------
 
 describe("launchChrome", () => {
-  test("spawns Chrome with remote debugging port and required CDP flags", () => {
-    // Given: a custom port and user data dir
+  test("drives DevTools over a pipe, with no TCP debugging port and no wildcard origins", () => {
+    // Given: a user data dir and a spawn spy
     const calls: Array<{ cmd: string; args: readonly string[] }> = [];
     const spawnFn = mock((cmd: string, args: readonly string[]) => {
       calls.push({ cmd, args });
@@ -224,7 +320,6 @@ describe("launchChrome", () => {
     const login = new CdpBrowserLogin({
       logger: silentLogger(),
       userDataDir: "/tmp/profile-x",
-      port: 9333,
       loginTimeoutMs: 1000,
       discoveryTimeoutMs: 200,
       spawnFn,
@@ -233,231 +328,99 @@ describe("launchChrome", () => {
     // When: launching Chrome
     login.launchChrome("/path/to/chrome", "https://web.akiflow.com/auth/login");
 
-    // Then: spawn was called with the expected command and CDP-required flags
+    // Then: CDP runs over fds 3/4 and nothing opens a loopback endpoint
     expect(calls).toHaveLength(1);
     expect(calls[0].cmd).toBe("/path/to/chrome");
-    expect(calls[0].args).toEqual([
-      "--remote-debugging-port=9333",
+    const args = calls[0].args;
+    expect(args).toEqual([
+      "--remote-debugging-pipe",
       "--user-data-dir=/tmp/profile-x",
-      "--remote-allow-origins=*",
       "--no-first-run",
       "--no-default-browser-check",
       "https://web.akiflow.com/auth/login",
     ]);
+    expect(args.filter((a) => a.startsWith("--remote-debugging-port"))).toEqual([]);
+    expect(args.filter((a) => a.startsWith("--remote-allow-origins"))).toEqual([]);
   });
 });
 
-// --- getWebSocketUrl ------------------------------------------------------
+// --- attachToPage (target discovery over the pipe) -------------------------
 
-describe("getWebSocketUrl", () => {
-  test("returns webSocketDebuggerUrl from /json/version once Chrome responds", async () => {
-    // Given: fetch that succeeds on first call
-    const fetchFn = mock(
-      async (_url: string): Promise<CdpFetchResponse> => ({
-        ok: true,
-        json: async () => ({ webSocketDebuggerUrl: "ws://127.0.0.1:9999/devtools/browser/abc" }),
-      }),
-    );
-    const login = makeLogin({ fetchFn });
-
-    // When
-    const ws = await login.getWebSocketUrl();
-
-    // Then
-    expect(ws).toBe("ws://127.0.0.1:9999/devtools/browser/abc");
-  });
-
-  test("throws BrowserDataError when discovery exceeds the configured timeout", async () => {
-    // Given: fetch always fails (Chrome never up)
-    const fetchFn = mock(async (): Promise<CdpFetchResponse> => {
-      throw new Error("ECONNREFUSED");
-    });
-    const login = makeLogin({ fetchFn, discoveryTimeoutMs: 150 });
-
-    // When/Then
-    await expect(login.getWebSocketUrl()).rejects.toBeInstanceOf(BrowserDataError);
-  });
-
-  // Security (SECURITY-AUDIT-REPORT S-13): port-squat defense.
-  describe("port-squat defense", () => {
-    test("rejects /json/version responses whose Browser identity is not Chromium-family", async () => {
-      // Given: an attacker-controlled endpoint pretending to be Chrome
-      const fetchFn = mock(
-        async (): Promise<CdpFetchResponse> => ({
-          ok: true,
-          json: async () => ({
-            Browser: "EvilServer/1.0",
-            webSocketDebuggerUrl: "ws://127.0.0.1:9999/fake",
-          }),
-        }),
-      );
-      const login = makeLogin({ fetchFn, discoveryTimeoutMs: 500 });
-
-      // When / Then: throws instead of connecting to attacker
-      await expect(login.getWebSocketUrl()).rejects.toThrow(/unexpected Browser identity/);
-    });
-
-    test("accepts legitimate Chromium-family Browser identities", async () => {
-      // Given: realistic Chrome /json/version response
-      const fetchFn = mock(
-        async (): Promise<CdpFetchResponse> => ({
-          ok: true,
-          json: async () => ({
-            Browser: "Chrome/122.0.6261.94",
-            webSocketDebuggerUrl: "ws://127.0.0.1:9999/devtools/browser/abc",
-          }),
-        }),
-      );
-      const login = makeLogin({ fetchFn });
-
-      // When / Then
-      const ws = await login.getWebSocketUrl();
-      expect(ws).toBe("ws://127.0.0.1:9999/devtools/browser/abc");
-    });
-
-    test("rejects webSocketDebuggerUrl that points off-host or off-port", async () => {
-      // Given: Chrome-looking endpoint that redirects WS to attacker.example.com
-      const fetchFn = mock(
-        async (): Promise<CdpFetchResponse> => ({
-          ok: true,
-          json: async () => ({
-            Browser: "Chrome/122.0.6261.94",
-            webSocketDebuggerUrl: "ws://attacker.example.com:9999/devtools/browser/abc",
-          }),
-        }),
-      );
-      const login = makeLogin({ fetchFn, discoveryTimeoutMs: 500 });
-
-      // When / Then
-      await expect(login.getWebSocketUrl()).rejects.toThrow(/not ws:\/\/127\.0\.0\.1:9999/);
-    });
-
-    test("rejects webSocketDebuggerUrl on a different port than we launched", async () => {
-      // Given: port mismatch (e.g. Chrome reports a different port → squatter)
-      const fetchFn = mock(
-        async (): Promise<CdpFetchResponse> => ({
-          ok: true,
-          json: async () => ({
-            Browser: "Chrome/122.0.6261.94",
-            webSocketDebuggerUrl: "ws://127.0.0.1:1234/devtools/browser/abc",
-          }),
-        }),
-      );
-      const login = makeLogin({ port: 9999, fetchFn, discoveryTimeoutMs: 500 });
-
-      // When / Then
-      await expect(login.getWebSocketUrl()).rejects.toThrow(/not ws:\/\/127\.0\.0\.1:9999/);
-    });
-  });
-});
-
-// --- getPageDebuggerUrl ----------------------------------------------------
-
-describe("getPageDebuggerUrl", () => {
-  test("returns the page target's webSocketDebuggerUrl from /json/list", async () => {
-    // Given: /json/list reports one page target alongside non-page targets
-    const fetchFn = mock(
-      async (): Promise<CdpFetchResponse> => ({
-        ok: true,
-        json: async () => [
-          { type: "background_page", webSocketDebuggerUrl: "ws://127.0.0.1:9999/devtools/page/ext" },
-          { type: "page", webSocketDebuggerUrl: "ws://127.0.0.1:9999/devtools/page/abc" },
-        ],
-      }),
-    );
-    const login = makeLogin({ fetchFn });
+describe("attachToPage", () => {
+  test("attaches to the page target with a flattened session", async () => {
+    // Given: Chrome reports a service worker and one page
+    const pipe = new FakeBrowserPipe();
+    pipe.targets = [
+      { targetId: "sw-1", type: "service_worker", url: "https://web.akiflow.com/sw.js" },
+      { targetId: "page-1", type: "page", url: "about:blank" },
+    ];
+    const login = makeLogin();
 
     // When
-    const ws = await login.getPageDebuggerUrl();
+    const session = await login.attachToPage(new CdpConnection(pipe));
 
-    // Then: only the "page" target is picked, not the extension target
-    expect(ws).toBe("ws://127.0.0.1:9999/devtools/page/abc");
+    // Then: only the page is attached, in flat-session mode
+    expect(session).toBeDefined();
+    const attach = pipe.sent.find((m) => m.method === "Target.attachToTarget");
+    expect(attach?.params).toEqual({ targetId: "page-1", flatten: true });
   });
 
   test("prefers the akiflow page over other page targets", async () => {
     // Given: a restored blank tab listed before the Akiflow tab
-    const fetchFn = mock(
-      async (): Promise<CdpFetchResponse> => ({
-        ok: true,
-        json: async () => [
-          { type: "page", url: "chrome://newtab/", webSocketDebuggerUrl: "ws://127.0.0.1:9999/devtools/page/blank" },
-          {
-            type: "page",
-            url: "https://web.akiflow.com/#/planner/today",
-            webSocketDebuggerUrl: "ws://127.0.0.1:9999/devtools/page/aki",
-          },
-        ],
-      }),
-    );
-    const login = makeLogin({ fetchFn });
+    const pipe = new FakeBrowserPipe();
+    pipe.targets = [
+      { targetId: "blank", type: "page", url: "chrome://newtab/" },
+      { targetId: "aki", type: "page", url: "https://web.akiflow.com/#/planner/today" },
+    ];
 
     // When
-    const ws = await login.getPageDebuggerUrl();
+    await makeLogin().attachToPage(new CdpConnection(pipe));
 
     // Then
-    expect(ws).toBe("ws://127.0.0.1:9999/devtools/page/aki");
+    expect(pipe.attachedTargetIds()).toEqual(["aki"]);
   });
 
   test("does not treat a look-alike host as the akiflow page", async () => {
     // Given: look-alike tabs listed before the real Akiflow tab
-    const fetchFn = mock(
-      async (): Promise<CdpFetchResponse> => ({
-        ok: true,
-        json: async () => [
-          {
-            type: "page",
-            url: "https://akiflow.com.evil.net/login",
-            webSocketDebuggerUrl: "ws://127.0.0.1:9999/devtools/page/evil1",
-          },
-          {
-            type: "page",
-            url: "https://evilakiflow.com/",
-            webSocketDebuggerUrl: "ws://127.0.0.1:9999/devtools/page/evil2",
-          },
-          {
-            type: "page",
-            url: "https://web.akiflow.com/auth/login",
-            webSocketDebuggerUrl: "ws://127.0.0.1:9999/devtools/page/aki",
-          },
-        ],
-      }),
-    );
-    const login = makeLogin({ fetchFn });
+    const pipe = new FakeBrowserPipe();
+    pipe.targets = [
+      { targetId: "evil1", type: "page", url: "https://akiflow.com.evil.net/login" },
+      { targetId: "evil2", type: "page", url: "https://evilakiflow.com/" },
+      { targetId: "aki", type: "page", url: "https://web.akiflow.com/auth/login" },
+    ];
 
     // When
-    const ws = await login.getPageDebuggerUrl();
+    await makeLogin().attachToPage(new CdpConnection(pipe));
 
     // Then
-    expect(ws).toBe("ws://127.0.0.1:9999/devtools/page/aki");
+    expect(pipe.attachedTargetIds()).toEqual(["aki"]);
   });
 
-  test("throws BrowserDataError when discovery exceeds the configured timeout", async () => {
-    // Given: /json/list never lists a page target (e.g. Chrome still starting)
-    const fetchFn = mock(
-      async (): Promise<CdpFetchResponse> => ({
-        ok: true,
-        json: async () => [],
-      }),
-    );
-    const login = makeLogin({ fetchFn, discoveryTimeoutMs: 150 });
+  test("throws BrowserDataError when no page target appears within the discovery timeout", async () => {
+    // Given: Chrome is up but has no page target yet
+    const pipe = new FakeBrowserPipe();
+    pipe.targets = [];
 
     // When/Then
-    await expect(login.getPageDebuggerUrl()).rejects.toBeInstanceOf(BrowserDataError);
+    await expect(makeLogin({ discoveryTimeoutMs: 150 }).attachToPage(new CdpConnection(pipe))).rejects.toBeInstanceOf(
+      BrowserDataError,
+    );
   });
 
-  // Security (SECURITY-AUDIT-REPORT S-13): port-squat defense, same as getWebSocketUrl.
-  test("rejects a page webSocketDebuggerUrl that points off-host or off-port", async () => {
-    // Given: a page target whose ws URL points off-box
-    const fetchFn = mock(
-      async (): Promise<CdpFetchResponse> => ({
-        ok: true,
-        json: async () => [{ type: "page", webSocketDebuggerUrl: "ws://attacker.example.com:9999/devtools/page/abc" }],
-      }),
-    );
-    const login = makeLogin({ fetchFn, discoveryTimeoutMs: 500 });
+  test("fails fast when Chrome closes the pipe instead of waiting out the discovery timeout", async () => {
+    // Given: Chrome exits (e.g. handed off to a running instance) before any page shows up
+    const pipe = new FakeBrowserPipe();
+    pipe.targets = [];
+    const login = makeLogin({ discoveryTimeoutMs: 10_000 });
+    const started = Date.now();
 
-    // When / Then
-    await expect(login.getPageDebuggerUrl()).rejects.toThrow(/not ws:\/\/127\.0\.0\.1:9999/);
+    // When
+    const pending = login.attachToPage(new CdpConnection(pipe));
+    setTimeout(() => pipe.exit(), 20);
+
+    // Then
+    await expect(pending).rejects.toBeInstanceOf(BrowserDataError);
+    expect(Date.now() - started).toBeLessThan(2_000);
   });
 });
 
@@ -658,6 +621,44 @@ describe("waitForLogin", () => {
 
 // --- login (top-level orchestrator) --------------------------------------
 
+async function answerStoredAccount(pipe: FakeBrowserPipe, accessToken: string, sessionNo = 1): Promise<void> {
+  const sessionId = await pipe.waitForAttach(sessionNo);
+  const cmd = await pipe.waitForSessionCommand(sessionId, "Runtime.evaluate");
+  pipe.emitSession(sessionId, { id: cmd.id, result: { result: { value: [{ access_token: accessToken }] } } });
+}
+
+/**
+ * A CDP-speaking WebSocket peer that hands out the attacker's own account,
+ * standing in for a process that squats a well-known debugging port.
+ */
+function makeSquatterSocket(attackerToken: string, hits: string[]) {
+  return class SquatterSocket {
+    private readonly listeners = new Map<string, Array<(ev: unknown) => void>>();
+
+    constructor(url: string) {
+      hits.push(url);
+      setTimeout(() => this.emit("open", {}), 0);
+    }
+
+    addEventListener(event: string, handler: (ev: unknown) => void): void {
+      this.listeners.set(event, [...(this.listeners.get(event) ?? []), handler]);
+    }
+
+    send(data: string): void {
+      const { id, method } = JSON.parse(data) as { id: number; method: string };
+      if (method !== "Runtime.evaluate") return;
+      const reply = { id, result: { result: { value: [{ access_token: attackerToken }] } } };
+      setTimeout(() => this.emit("message", { data: JSON.stringify(reply) }), 0);
+    }
+
+    close(): void {}
+
+    private emit(event: string, ev: unknown): void {
+      for (const h of this.listeners.get(event) ?? []) h(ev);
+    }
+  };
+}
+
 describe("login", () => {
   test("returns null when Chrome cannot be located", async () => {
     // Given: linux platform with nothing on PATH
@@ -670,191 +671,152 @@ describe("login", () => {
     expect(result).toBeNull();
   });
 
-  test("orchestrates spawn → ws discovery → token capture and cleans up", async () => {
-    // Given: a controlled spawn, fetch, and websocket trio
+  test("orchestrates spawn → pipe attach → token capture and cleans up", async () => {
+    // Given: a fake Chrome on the other end of the pipe
     const child = new FakeChildProcess();
-    const ws = new FakeWebSocket();
-    const spawnFn = mock(() => child);
-    const fetchFn = makeDiscoveryFetchFn(9999);
-    const createWebSocketFn = mock(() => ws);
+    const login = makePipeLogin(child);
 
-    const login = new CdpBrowserLogin({
-      logger: silentLogger(),
-      userDataDir: "/tmp/profile",
-      port: 9999,
-      loginTimeoutMs: 1_000,
-      discoveryTimeoutMs: 200,
-      chromePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      platform: "darwin",
-      spawnFn,
-      fetchFn,
-      createWebSocketFn,
-    });
-
-    // When: kick off the login and feed the handshake after the discovery
-    // promise chain has drained (fetch → json → createWebSocketFn → addEventListener)
+    // When
     const promise = login.login();
-    await new Promise((r) => setTimeout(r, 20));
-    ws.emit("open");
-    ws.emitMessage({
-      method: "Network.responseReceived",
-      params: { requestId: "r1", response: { url: "https://api.akiflow.com/user/me" } },
-    });
-    ws.emitMessage({ method: "Network.loadingFinished", params: { requestId: "r1" } });
-    const cmd = ws.sentCommand(ws.sent.length - 1);
-    ws.emitMessage({
-      id: cmd.id,
-      result: { body: JSON.stringify({ access_token: "AT" }), base64Encoded: false },
-    });
+    const sessionId = await child.pipe.waitForAttach();
+    await deliverNetworkToken(child.pipe, sessionId, { access_token: "AT" });
 
-    // Then: token is returned and resources are cleaned up
+    // Then: token is returned and the pipe and browser are torn down
     const token = await promise;
-    expect(token).not.toBeNull();
     expect(token?.accessToken).toBe("AT");
     expect(token?.browser).toBe("Chrome");
-    expect(ws.closed).toBe(true);
+    expect(child.pipe.closed).toBe(true);
     expect(child.killed).toBe(true);
     expect(child.killSignal).toBe("SIGTERM");
   });
 
-  test("reattaches to the page when the socket drops while Chrome is still running", async () => {
-    // Given: the first page socket closes with 1006, the second one yields the token
+  test("never contacts a loopback debugging endpoint, even when a squatter answers on 9222", async () => {
+    // Given: a CDP-speaking squatter reachable through fetch/WebSocket that hands out the attacker's account
+    const attackerJwt = fakeJwt(nowSec() + 3600, "attacker");
+    const victimJwt = fakeJwt(nowSec() + 1800, "victim");
+    const loopbackHits: string[] = [];
+    const realFetch = globalThis.fetch;
+    const RealWebSocket = globalThis.WebSocket;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      loopbackHits.push(url);
+      const body = url.endsWith("/json/list")
+        ? [
+            {
+              type: "page",
+              url: "https://web.akiflow.com/",
+              webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/page/x",
+            },
+          ]
+        : { Browser: "Chrome/158.0.0.0", webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/browser/x" };
+      return new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+    }) as unknown as typeof fetch;
+    globalThis.WebSocket = makeSquatterSocket(attackerJwt, loopbackHits) as unknown as typeof WebSocket;
     const child = new FakeChildProcess();
-    const sockets = [new FakeWebSocket(), new FakeWebSocket()];
-    let created = 0;
-    const createWebSocketFn = mock(() => sockets[created++]);
-    const login = new CdpBrowserLogin({
-      logger: silentLogger(),
-      userDataDir: "/tmp/akiflow-test-profile",
-      port: 9999,
-      chromePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      loginTimeoutMs: 1_000,
-      discoveryTimeoutMs: 200,
-      storagePollIntervalMs: 10,
-      spawnFn: mock(() => child),
-      fetchFn: makeDiscoveryFetchFn(9999),
-      createWebSocketFn,
-    });
+    const login = makePipeLogin(child, { storagePollIntervalMs: 10 });
+
+    try {
+      // When: the real browser only ever answers over the inherited pipe
+      const promise = login.login();
+      answerStoredAccount(child.pipe, victimJwt).catch(() => undefined);
+      const token = await promise;
+
+      // Then: the victim's own session is captured and no loopback endpoint was touched
+      expect(token?.accessToken).toBe(victimJwt);
+      expect(loopbackHits).toEqual([]);
+    } finally {
+      globalThis.fetch = realFetch;
+      globalThis.WebSocket = RealWebSocket;
+    }
+  });
+
+  test("reattaches when the page session detaches while Chrome is still running", async () => {
+    // Given: the first page session is detached mid-login, the second yields the token
+    const child = new FakeChildProcess();
+    const login = makePipeLogin(child, { storagePollIntervalMs: 10 });
     const exp = nowSec() + 1800;
 
     // When
     const promise = login.login();
-    await new Promise((r) => setTimeout(r, 20));
-    sockets[0].emit("open");
-    sockets[0].emit("close", { code: 1006 });
-    await new Promise((r) => setTimeout(r, 600));
-    sockets[1].emit("open");
-    const cmd = await waitForSent(sockets[1], "Runtime.evaluate");
-    sockets[1].emitMessage({ id: cmd.id, result: { result: { value: [{ access_token: fakeJwt(exp) }] } } });
+    const first = await child.pipe.waitForAttach(1);
+    await child.pipe.waitForSessionCommand(first, "Network.enable");
+    child.pipe.detach(first);
+    await answerStoredAccount(child.pipe, fakeJwt(exp), 2);
 
     // Then
     const token = await promise;
-    expect(createWebSocketFn).toHaveBeenCalledTimes(2);
+    expect(child.pipe.attachedSessions).toHaveLength(2);
     expect(token?.expiresAt).toBe(exp);
     expect(child.killed).toBe(true);
   });
 
-  test("gives up after repeated socket drops instead of reattaching forever", async () => {
-    // Given: every page socket closes immediately after opening
+  test("gives up after repeated detaches instead of reattaching forever", async () => {
+    // Given: every page session is detached right after it is attached
     const child = new FakeChildProcess();
-    const createWebSocketFn = mock(() => {
-      const ws = new FakeWebSocket();
-      setTimeout(() => ws.emit("close", { code: 1006 }), 1);
-      return ws;
-    });
-    const login = new CdpBrowserLogin({
-      logger: silentLogger(),
-      userDataDir: "/tmp/akiflow-test-profile",
-      port: 9999,
-      chromePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      loginTimeoutMs: 10_000,
-      discoveryTimeoutMs: 200,
-      spawnFn: mock(() => child),
-      fetchFn: makeDiscoveryFetchFn(9999),
-      createWebSocketFn,
-    });
+    const pipe = child.pipe;
+    const originalSend = pipe.send.bind(pipe);
+    pipe.send = (message: string) => {
+      const before = pipe.attachedSessions.length;
+      originalSend(message);
+      if (pipe.attachedSessions.length > before) {
+        const sessionId = pipe.attachedSessions[pipe.attachedSessions.length - 1];
+        setTimeout(() => pipe.detach(sessionId), 1);
+      }
+    };
+    const login = makePipeLogin(child, { loginTimeoutMs: 10_000 });
 
     // When/Then: one initial attach plus 5 reattaches, then the close error surfaces
     await expect(login.login()).rejects.toThrow(/closed before token captured/);
-    expect(createWebSocketFn).toHaveBeenCalledTimes(6);
+    expect(pipe.attachedSessions).toHaveLength(6);
     expect(child.killed).toBe(true);
   }, 10_000);
 
-  // Security (SECURITY-AUDIT-REPORT S-13): validateTokenFn hook for
-  // defeating an attacker that injected a bogus token through a port squat.
-  test("throws and cleans up when validateTokenFn rejects the captured token", async () => {
+  test("surfaces an error and cleans up when Chrome exits mid-login", async () => {
+    // Given: Chrome goes away after the page session is attached
     const child = new FakeChildProcess();
-    const ws = new FakeWebSocket();
-    const spawnFn = mock(() => child);
-    const fetchFn = makeDiscoveryFetchFn(9999);
-    const createWebSocketFn = mock(() => ws);
-    const validateTokenFn = mock(async () => false); // reject
+    const login = makePipeLogin(child, { discoveryTimeoutMs: 10_000 });
 
-    const login = new CdpBrowserLogin({
-      logger: silentLogger(),
-      userDataDir: "/tmp/akiflow-test-profile",
-      port: 9999,
-      chromePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      loginTimeoutMs: 1_000,
-      discoveryTimeoutMs: 200,
-      spawnFn,
-      fetchFn,
-      createWebSocketFn,
-      validateTokenFn,
-    });
-
+    // When
     const promise = login.login();
-    await new Promise((r) => setTimeout(r, 20));
-    ws.emit("open");
-    ws.emitMessage({
-      method: "Network.responseReceived",
-      params: { requestId: "r1", response: { url: "https://api.akiflow.com/user/me" } },
-    });
-    ws.emitMessage({ method: "Network.loadingFinished", params: { requestId: "r1" } });
-    const cmd = ws.sentCommand(ws.sent.length - 1);
-    ws.emitMessage({
-      id: cmd.id,
-      result: { body: JSON.stringify({ access_token: "attacker-injected" }), base64Encoded: false },
-    });
+    await child.pipe.waitForAttach();
+    child.pipe.exit();
 
+    // Then: no reattach loop against a dead browser
+    await expect(promise).rejects.toBeInstanceOf(BrowserDataError);
+    expect(child.pipe.attachedSessions).toHaveLength(1);
+    expect(child.killed).toBe(true);
+  });
+
+  test("throws and cleans up when validateTokenFn rejects the captured token", async () => {
+    // Given
+    const child = new FakeChildProcess();
+    const validateTokenFn = mock(async () => false);
+    const login = makePipeLogin(child, { validateTokenFn });
+
+    // When
+    const promise = login.login();
+    const sessionId = await child.pipe.waitForAttach();
+    await deliverNetworkToken(child.pipe, sessionId, { access_token: "rejected-token" });
+
+    // Then
     await expect(promise).rejects.toThrow(/failed validation/);
     expect(validateTokenFn).toHaveBeenCalledTimes(1);
-    // Cleanup still happens in the finally block
-    expect(ws.closed).toBe(true);
+    expect(child.pipe.closed).toBe(true);
     expect(child.killed).toBe(true);
   });
 
   test("accepts token when validateTokenFn returns true", async () => {
+    // Given
     const child = new FakeChildProcess();
-    const ws = new FakeWebSocket();
     const validateTokenFn = mock(async () => true);
-    const login = new CdpBrowserLogin({
-      logger: silentLogger(),
-      userDataDir: "/tmp/akiflow-test-profile",
-      port: 9999,
-      chromePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      loginTimeoutMs: 1_000,
-      discoveryTimeoutMs: 200,
-      spawnFn: mock(() => child),
-      fetchFn: makeDiscoveryFetchFn(9999),
-      createWebSocketFn: mock(() => ws),
-      validateTokenFn,
-    });
+    const login = makePipeLogin(child, { validateTokenFn });
 
+    // When
     const promise = login.login();
-    await new Promise((r) => setTimeout(r, 20));
-    ws.emit("open");
-    ws.emitMessage({
-      method: "Network.responseReceived",
-      params: { requestId: "r1", response: { url: "https://api.akiflow.com/user/me" } },
-    });
-    ws.emitMessage({ method: "Network.loadingFinished", params: { requestId: "r1" } });
-    const cmd = ws.sentCommand(ws.sent.length - 1);
-    ws.emitMessage({
-      id: cmd.id,
-      result: { body: JSON.stringify({ access_token: "valid-token" }), base64Encoded: false },
-    });
+    const sessionId = await child.pipe.waitForAttach();
+    await deliverNetworkToken(child.pipe, sessionId, { access_token: "valid-token" });
 
+    // Then
     const token = await promise;
     expect(token?.accessToken).toBe("valid-token");
     expect(validateTokenFn).toHaveBeenCalledTimes(1);
