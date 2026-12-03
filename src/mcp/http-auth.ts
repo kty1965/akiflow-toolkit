@@ -90,8 +90,13 @@ export async function answerAuthChallenge(req: Request, token: string): Promise<
   if (Number(req.headers.get("content-length")) > MAX_CHALLENGE_BODY_BYTES) {
     return new Response("Payload Too Large", { status: 413 });
   }
-  const body = await req.text();
-  if (body.length > MAX_CHALLENGE_BODY_BYTES) return new Response("Payload Too Large", { status: 413 });
+  let body: string | null;
+  try {
+    body = await readBodyUpTo(req, MAX_CHALLENGE_BODY_BYTES);
+  } catch {
+    return new Response("Bad Request", { status: 400 });
+  }
+  if (body === null) return new Response("Payload Too Large", { status: 413 });
 
   let parsed: unknown;
   try {
@@ -103,4 +108,24 @@ export async function answerAuthChallenge(req: Request, token: string): Promise<
   if (!isValidNonce(nonce)) return new Response("Bad Request", { status: 400 });
 
   return Response.json({ proof: serverProof(token, nonce) }, { headers: { "Cache-Control": "no-store" } });
+}
+
+// A chunked body carries no Content-Length, so the header check above cannot
+// bound it; reading through the stream stops as soon as the limit is passed.
+async function readBodyUpTo(req: Request, limit: number): Promise<string | null> {
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf-8");
 }

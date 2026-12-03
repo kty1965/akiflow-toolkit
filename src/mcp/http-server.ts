@@ -14,6 +14,10 @@ import { buildMcpServer, runUntilSignal } from "./server.ts";
 export const MCP_HTTP_DEFAULT_HOST = "127.0.0.1";
 export const MCP_HTTP_DEFAULT_PORT = 7823;
 export const MCP_HTTP_PATH = "/mcp";
+// Bun's default is 128 MiB. 4 MiB is the body limit the MCP SDK's streamable
+// HTTP transport applies on /mcp, so no tool call it accepts is refused here,
+// and no other route can be made to buffer more.
+export const MCP_HTTP_MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024;
 
 export function resolveMcpHttpPort(env: NodeJS.ProcessEnv = process.env): number {
   const port = Number(env.AF_MCP_HTTP_PORT);
@@ -68,6 +72,7 @@ export function listenMcpHttp(options: {
     reusePort: false,
     // Bun's 10s default would cut off slow tool calls that retry the API.
     idleTimeout: 255,
+    maxRequestBodySize: MCP_HTTP_MAX_REQUEST_BODY_BYTES,
     fetch: options.fetch,
   });
 }
