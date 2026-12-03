@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  BUN_RUN_FLAGS,
   buildServiceSpec,
   type CliWriter,
   type CommandResult,
@@ -36,6 +37,8 @@ const TARGET = `gui/${UID}/${SERVICE_LABEL}`;
 const BUN_LINK = "/opt/mise/installs/bun/latest/bin/bun";
 const AF_LINK = "/opt/mise/installs/af/latest/bin/af";
 const AF_SCRIPT = "/opt/mise/installs/af/1.9.0/node_modules/akiflow-toolkit/dist/index.js";
+
+const scriptOf = (program: readonly string[]) => program[1 + BUN_RUN_FLAGS.length];
 
 function scriptRuntime(overrides: Partial<ServiceRuntime> = {}): ServiceRuntime {
   const onPath: Record<string, string> = { bun: BUN_LINK, af: AF_LINK };
@@ -129,17 +132,17 @@ afterEach(async () => {
 
 describe("resolveServiceProgram", () => {
   test("script install runs the PATH af link with the PATH bun, not the versioned paths", () => {
-    expect(resolveServiceProgram(scriptRuntime())).toEqual([BUN_LINK, AF_LINK, "--mcp", "--http"]);
+    expect(resolveServiceProgram(scriptRuntime())).toEqual([BUN_LINK, ...BUN_RUN_FLAGS, AF_LINK, "--mcp", "--http"]);
   });
 
   test("keeps the running script when the af on PATH is another file", () => {
     const rt = scriptRuntime({ which: (bin) => (bin === "af" ? "/home/u/.local/share/mise/shims/af" : BUN_LINK) });
-    expect(resolveServiceProgram(rt)[1]).toBe(AF_SCRIPT);
+    expect(scriptOf(resolveServiceProgram(rt))).toBe(AF_SCRIPT);
   });
 
   test("keeps the running script when neither path resolves", () => {
     const rt = scriptRuntime({ argv: ["bun", "/gone/index.js"], realpath: () => null });
-    expect(resolveServiceProgram(rt)[1]).toBe("/gone/index.js");
+    expect(scriptOf(resolveServiceProgram(rt))).toBe("/gone/index.js");
   });
 
   test("a mise shim on PATH falls back to execPath", () => {
@@ -153,7 +156,7 @@ describe("resolveServiceProgram", () => {
 
   test("a relative entry is resolved against cwd", () => {
     const rt = scriptRuntime({ argv: ["bun", "src/index.ts"] });
-    expect(resolveServiceProgram(rt)[1]).toBe("/work/src/index.ts");
+    expect(scriptOf(resolveServiceProgram(rt))).toBe("/work/src/index.ts");
   });
 
   test("a compiled binary runs itself", () => {
@@ -234,7 +237,9 @@ describe("installService — launchd", () => {
     const plist = await readFile(plistPath, "utf-8");
     expect(plist).toContain(`<string>${launcherPath}</string>`);
     expect(plist).toContain(`<string>${configDir}</string>`);
-    expect(await readFile(launcherPath, "utf-8")).toContain(`exec '${BUN_LINK}' '${AF_LINK}' '--mcp' '--http'`);
+    expect(await readFile(launcherPath, "utf-8")).toContain(
+      `exec '${BUN_LINK}' '--no-env-file' '--config=/dev/null' '${AF_LINK}' '--mcp' '--http'`,
+    );
     expect((await stat(launcherPath)).mode & 0o777).toBe(0o755);
     expect(out.text()).toContain(`background item "${LAUNCHER_NAME}"`);
     expect(sys.calls).toEqual([`launchctl print ${TARGET}`, `launchctl bootstrap gui/${UID} ${plistPath}`]);
@@ -358,7 +363,9 @@ describe("systemd backend", () => {
     await installService(context(createSystemdBackend(home, env, sys.run), env));
 
     const unitPath = join(home, "xdg", "systemd", "user", "akiflow-mcp.service");
-    expect(await readFile(unitPath, "utf-8")).toContain('"/opt/mise/installs/af/latest/bin/af" "--mcp" "--http"');
+    expect(await readFile(unitPath, "utf-8")).toContain(
+      '"--no-env-file" "--config=/dev/null" "/opt/mise/installs/af/latest/bin/af" "--mcp" "--http"',
+    );
     expect(out.text()).toContain("loginctl enable-linger");
     expect(sys.calls).toEqual([
       "systemctl --user is-active --quiet akiflow-mcp.service",

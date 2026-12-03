@@ -32,7 +32,11 @@ Key decisions are documented as Architecture Decision Records (ADRs):
 `akiflow-toolkit`은 [Bun](https://bun.sh) runtime 전용 CLI입니다. Node.js로는 실행할 수 없습니다.
 
 - 배포 번들이 `bun:sqlite` 등 Bun 네이티브 모듈을 직접 사용합니다 (Chrome cookie DB 파싱 용도).
-- shebang이 `#!/usr/bin/env bun`으로 고정되어 있습니다.
+- shebang은 `#!/usr/bin/env -S bun --no-env-file --config=/dev/null` 입니다.
+  - `af` 를 실행한 폴더의 `.env` 와 `bunfig.toml`(preload 스크립트 포함)을 읽지 않습니다. 그래서 받아 온 저장소 안에서 `af` 나 stdio MCP 서버를 띄워도, 그 저장소의 코드나 환경변수가 섞여 들어오지 않습니다.
+  - `AF_*` 같은 설정은 셸 환경변수로 넘겨야 합니다.
+  - 컴파일 바이너리도 같은 이유로 `--no-compile-autoload-dotenv --no-compile-autoload-bunfig` 로 빌드합니다.
+  - `env -S` 가 필요합니다. macOS 와 GNU coreutils 8.30 이상에서 지원합니다.
 - Bun은 Node.js 호환 API를 대부분 지원하므로 기능적 제약은 거의 없습니다.
 
 > Node.js 지원이 필요하면 `better-sqlite3`로 교체하는 별도 마이그레이션이 필요합니다 ([docs/tasks/](./docs/tasks/) 참고).

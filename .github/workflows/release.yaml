@@ -35,6 +35,7 @@ jobs:
       - name: Compile binary
         run: |
           bun build --compile --minify ./src/index.ts \
+            --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
             --target=${{ matrix.target.platform }} \
             --outfile dist/${{ matrix.target.name }}
 

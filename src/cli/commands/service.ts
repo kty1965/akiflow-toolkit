@@ -93,6 +93,10 @@ export interface ServiceBackend {
 const READY_TIMEOUT_MS = 5000;
 const POLL_INTERVAL_MS = 200;
 
+// Bun otherwise loads .env and bunfig.toml (including its preload scripts) from the
+// working directory; the shebang in src/index.ts passes the same flags for direct runs.
+export const BUN_RUN_FLAGS: readonly string[] = ["--no-env-file", "--config=/dev/null"];
+
 export function resolveServiceProgram(rt: ServiceRuntime): string[] {
   const entry = rt.argv[1];
   // A `bun build --compile` binary embeds its entry under /$bunfs/ and runs as itself.
@@ -102,7 +106,7 @@ export function resolveServiceProgram(rt: ServiceRuntime): string[] {
   // pins the exact bun version and breaks once that version is uninstalled.
   const found = rt.which("bun");
   const bun = found && !found.includes("/shims/") ? found : rt.execPath;
-  return [bun, stableScriptPath(rt, resolve(rt.cwd, entry)), "--mcp", "--http"];
+  return [bun, ...BUN_RUN_FLAGS, stableScriptPath(rt, resolve(rt.cwd, entry)), "--mcp", "--http"];
 }
 
 // Bun reports the script by its resolved path, so an af started through mise's
