@@ -1,3 +1,10 @@
+## [1.10.7](https://github.com/kty1965/akiflow-toolkit/compare/v1.10.6...v1.10.7) (2026-12-03)
+
+
+### Bug Fixes
+
+* **auth:** drive the cdp login over a pipe ([235755e](https://github.com/kty1965/akiflow-toolkit/commit/235755e025243d6cc5cc4850a4d34e74229ab42f))
+
 ## [1.10.6](https://github.com/kty1965/akiflow-toolkit/compare/v1.10.5...v1.10.6) (2026-12-03)
 
 
