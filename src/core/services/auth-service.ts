@@ -117,7 +117,7 @@ export class AuthService {
   async reauthenticateInteractive(options: InteractiveAuthOptions = {}): Promise<Credentials> {
     const previous = await this.deps.storage.loadCredentials();
     await this.logout();
-    return this.loginInteractive({ mode: "interactive", ...options, previousAccountId: previous?.accountId });
+    return this.loginInteractive({ mode: "interactive", ...options, previousAccountId: storedAccountId(previous) });
   }
 
   private async loginInteractive(policy: AccountPolicy): Promise<Credentials> {
@@ -269,7 +269,7 @@ export class AuthService {
         if (!extracted) continue;
         const newCreds = this.bindAccount(
           await this.tokensToCredentials(extracted, stored),
-          stored?.accountId,
+          storedAccountId(stored),
           HEADLESS,
           reader.constructor.name,
         );
@@ -402,8 +402,14 @@ function isUnauthorized(err: unknown): err is NetworkError {
   return err instanceof NetworkError && err.status === 401;
 }
 
+// auth.json written before account binding has no accountId; its access token
+// still names the account the user logged in to, so bind to that at once.
+function storedAccountId(stored: Credentials | null): string | undefined {
+  return stored?.accountId ?? (stored ? accountIdFromAccessToken(stored.accessToken) : undefined);
+}
+
 function boundAccountId(stored: Credentials | null, policy: AccountPolicy): string | undefined {
-  return stored?.accountId ?? (policy.mode === "interactive" ? policy.previousAccountId : undefined);
+  return storedAccountId(stored) ?? (policy.mode === "interactive" ? policy.previousAccountId : undefined);
 }
 
 function accountIdFromAccessToken(token: string): string | undefined {

@@ -1313,9 +1313,28 @@ describe("AuthService", () => {
         expect(storage.state.current?.accountId).toBe("1001");
       });
 
-      test("a legacy auth.json without an id adopts a headless browser token's account", async () => {
-        // Given: unusable legacy credentials with no id
+      test("a legacy auth.json without an id is bound to its stored access token's account", async () => {
+        // Given: unusable legacy credentials with no id, whose access token names account 1001
         const storage = createStorage(unusableUserCredentials({ accountId: undefined }));
+        const { logger, warnings } = recordingLogger();
+        const { service } = buildService({
+          storage: storage.port,
+          browserReaders: [browserToken(FOREIGN_RT)],
+          refreshAccessToken: accountRefresher({ [FOREIGN_RT]: FOREIGN_ACCESS }).fn,
+          logger,
+        });
+
+        // When / Then: a headless caller refuses the other account's token
+        await expect(service.authenticate()).rejects.toThrow();
+        expect(storage.state.current?.accessToken).toBe(USER_ACCESS);
+        expect(warnings).toHaveLength(1);
+      });
+
+      test("a legacy auth.json whose access token has no sub adopts a headless browser token's account", async () => {
+        // Given: unusable legacy credentials with no id and an opaque access token
+        const storage = createStorage(
+          unusableUserCredentials({ accountId: undefined, accessToken: makeCredentials().accessToken }),
+        );
         const { logger, warnings } = recordingLogger();
         const { service } = buildService({
           storage: storage.port,
