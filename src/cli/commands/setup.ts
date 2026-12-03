@@ -1,7 +1,8 @@
 // ---------------------------------------------------------------------------
 // af setup — register the akiflow MCP server in AI editor configs (TASK-17)
 // Subcommands: `af setup claude-code|cursor|claude-desktop`
-// `af setup claude-code --http` points Claude Code at the shared HTTP server.
+// `af setup claude-code --http` points Claude Code at the shared HTTP server
+// (kept running by `af service install`).
 // Read, merge, atomic-write to preserve existing user config.
 // ---------------------------------------------------------------------------
 
@@ -16,6 +17,7 @@ import { MCP_HTTP_DEFAULT_HOST, MCP_HTTP_PATH, resolveMcpHttpPort } from "@mcp/h
 import { readOrCreateHttpToken } from "@mcp/http-token.ts";
 import { defineCommand } from "citty";
 import { handleCliError } from "../app.ts";
+import { probeMcpServer, type ServerProbe } from "./service.ts";
 
 export type SetupTargetName = "claude-code" | "cursor" | "claude-desktop";
 
@@ -46,6 +48,7 @@ export interface SetupCommandOptions {
   confirm?: ConfirmPrompt;
   home?: string;
   platform?: NodeJS.Platform;
+  probe?: ServerProbe;
 }
 
 export interface AkiflowStdioEntry {
@@ -239,6 +242,7 @@ export async function runSetupTarget(
   stdout: CliWriter,
   confirm: ConfirmPrompt,
   entry: AkiflowMcpEntry = AKIFLOW_MCP_ENTRY,
+  probe: ServerProbe = probeMcpServer,
 ): Promise<void> {
   const result = await registerMcpServer(target.configPath, entry, confirm);
 
@@ -257,6 +261,7 @@ export async function runSetupTarget(
   if (result.state === "already") {
     stdout.write(`Already registered: ${target.displayName} (${target.configPath})\n`);
     await printAuthStatus(components, stdout);
+    await printHttpServerHint(entry, stdout, probe);
     return;
   }
 
@@ -265,10 +270,17 @@ export async function runSetupTarget(
   stdout.write(`  Target: ${target.displayName}\n`);
   stdout.write(`  ${isHttpEntry(entry) ? "Server" : "Command"}: ${describeEntry(entry)}\n`);
   await printAuthStatus(components, stdout);
-  if (isHttpEntry(entry)) {
-    stdout.write("\nThe HTTP server must be running: 'af --mcp --http' (see README for the systemd unit).\n");
-  }
+  await printHttpServerHint(entry, stdout, probe);
   stdout.write(`\nNext: restart ${target.displayName} to pick up the new server.\n`);
+}
+
+async function printHttpServerHint(entry: AkiflowMcpEntry, stdout: CliWriter, probe: ServerProbe): Promise<void> {
+  if (!isHttpEntry(entry)) return;
+  if (await probe(entry.url)) {
+    stdout.write(`\nThe HTTP server is up at ${entry.url}.\n`);
+  } else {
+    stdout.write(`\nNothing answers at ${entry.url} yet. Start the server as a login service:\n  af service install\n`);
+  }
 }
 
 async function printAuthStatus(components: SetupCommandComponents, stdout: CliWriter): Promise<void> {
@@ -296,12 +308,13 @@ export function createSetupCommand(components: SetupCommandComponents, options: 
   const confirm = options.confirm ?? defaultConfirm;
   const home = options.home ?? homedir();
   const platform = options.platform ?? process.platform;
+  const probe = options.probe ?? probeMcpServer;
 
   const run = async (name: SetupTargetName, http = false) => {
     try {
       const target = resolveSetupTarget(name, { home, platform });
       const entry = http ? buildHttpEntry(await readOrCreateHttpToken(components.config.configDir)) : undefined;
-      await runSetupTarget(target, components, stdout, confirm, entry);
+      await runSetupTarget(target, components, stdout, confirm, entry, probe);
     } catch (err) {
       handleCliError(err, components.logger);
     }

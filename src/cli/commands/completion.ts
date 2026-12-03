@@ -37,7 +37,7 @@ const BASH_SCRIPT = `# af completion for bash
 _af_completion() {
   local cur="\${COMP_WORDS[COMP_CWORD]}"
   local prev="\${COMP_WORDS[COMP_CWORD-1]}"
-  local commands="auth add ls do cache task project cal block setup completion --mcp --help --version"
+  local commands="auth add ls do cache task project cal block setup service completion --mcp --help --version"
 
   if [[ $COMP_CWORD -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
@@ -63,6 +63,10 @@ _af_completion() {
       ;;
     setup)
       COMPREPLY=( $(compgen -W "claude-code cursor claude-desktop" -- "$cur") )
+      return 0
+      ;;
+    service)
+      COMPREPLY=( $(compgen -W "install uninstall restart status" -- "$cur") )
       return 0
       ;;
     completion)
@@ -93,6 +97,7 @@ _af() {
     'cal:Calendar commands'
     'block:Time block commands'
     'setup:Register MCP server in AI editor configs'
+    'service:Run the shared HTTP MCP server as a login service'
     'completion:Generate shell completion script'
   )
 
@@ -121,6 +126,9 @@ _af() {
         setup)
           _values 'setup target' 'claude-code' 'cursor' 'claude-desktop'
           ;;
+        service)
+          _values 'service subcommand' 'install' 'uninstall' 'restart' 'status'
+          ;;
         completion)
           _values 'shell' 'bash' 'zsh' 'fish'
           ;;
@@ -145,6 +153,7 @@ complete -c af -n "__fish_use_subcommand" -a "project" -d "Project management"
 complete -c af -n "__fish_use_subcommand" -a "cal" -d "Calendar commands"
 complete -c af -n "__fish_use_subcommand" -a "block" -d "Time block commands"
 complete -c af -n "__fish_use_subcommand" -a "setup" -d "Register MCP server"
+complete -c af -n "__fish_use_subcommand" -a "service" -d "Run the shared HTTP MCP server as a service"
 complete -c af -n "__fish_use_subcommand" -a "completion" -d "Generate shell completion"
 
 complete -c af -n "__fish_seen_subcommand_from auth" -a "status logout refresh"
@@ -152,6 +161,7 @@ complete -c af -n "__fish_seen_subcommand_from task" -a "edit move plan snooze d
 complete -c af -n "__fish_seen_subcommand_from project" -a "ls add delete"
 complete -c af -n "__fish_seen_subcommand_from cache" -a "clear"
 complete -c af -n "__fish_seen_subcommand_from setup" -a "claude-code cursor claude-desktop"
+complete -c af -n "__fish_seen_subcommand_from service" -a "install uninstall restart status"
 complete -c af -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
 `;
 
