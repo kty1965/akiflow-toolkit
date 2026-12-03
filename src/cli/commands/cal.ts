@@ -8,6 +8,7 @@ import { ValidationError } from "@core/errors/index.ts";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
 import type { Calendar, CalendarEvent } from "@core/types.ts";
 import { computeFreeSlotsByDate, type FreeSlot } from "@core/utils/free-slots.ts";
+import { sanitizeForTerminal } from "@core/utils/sanitize-text.ts";
 import { defineCommand } from "citty";
 import { handleCliError } from "../app.ts";
 
@@ -131,7 +132,7 @@ export function formatEventsText(byDate: Record<string, CalendarEvent[]>, calend
     for (const ev of events) {
       const timeRange = `${localTime(ev.start, date)}-${localTime(ev.end, date)}`;
       const calName = calendarName.get(ev.calendarId) ?? ev.calendarId;
-      sections.push(`  ${timeRange}  ${ev.title}  [${calName}]`);
+      sections.push(sanitizeForTerminal(`  ${timeRange}  ${ev.title}  [${calName}]`));
     }
   }
   return `${sections.join("\n")}\n`;

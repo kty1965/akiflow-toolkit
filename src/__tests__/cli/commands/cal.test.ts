@@ -288,3 +288,69 @@ describe("createCalCommand", () => {
     expect(calls.getEvents).toEqual(["2026-04-16", "2026-04-17", "2026-04-18"]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Server text containing terminal control sequences
+// ---------------------------------------------------------------------------
+
+const HOSTILE_TITLE = "Standup\x1b]52;c;AAAA\x07\r  09:00-10:00  spoofed";
+
+function hasByte(out: string, byte: number): boolean {
+  return Buffer.from(out, "utf8").includes(byte);
+}
+
+describe("createCalCommand — control sequences in server text", () => {
+  async function runCal(json: boolean, calendars: Calendar[], events: CalendarEvent[]): Promise<string> {
+    const { service } = createFakeQuery({
+      getEvents: async (d) => (d === "2026-04-16" ? events : []),
+      getCalendars: async () => calendars,
+    });
+    const { stream, chunks } = capturingStream();
+    const cmd = createCalCommand(
+      { taskQuery: service, logger: silentLogger() },
+      { stdout: stream, now: () => new Date("2026-04-16T10:00:00Z") },
+    );
+    await cmd.run?.({ rawArgs: json ? ["--json"] : [], args: { _: [], free: false, json }, cmd });
+    return chunks.join("");
+  }
+
+  test("text output carries no ESC or CR byte from an invite title or calendar name", async () => {
+    // Given: an invite whose title embeds OSC 52 + bare CR, on a calendar whose name embeds CSI
+    const calendars = [{ id: "cal-primary", name: "Team\x1b[2K\rCal", provider: "google" }] as Calendar[];
+    const events = [makeEvent({ title: HOSTILE_TITLE })];
+
+    // When: rendered as text
+    const out = await runCal(false, calendars, events);
+
+    // Then: the control bytes are gone and the readable parts remain
+    expect(hasByte(out, 0x1b)).toBe(false);
+    expect(hasByte(out, 0x0d)).toBe(false);
+    expect(hasByte(out, 0x07)).toBe(false);
+    expect(out.includes("Standup")).toBe(true);
+    expect(out.includes("�")).toBe(true);
+  });
+
+  test("the calendar-id fallback and unparsed times are sanitized too", async () => {
+    // Given: no calendar mapping (falls back to calendarId) and a start value the time regex cannot parse
+    const events = [makeEvent({ calendarId: "cal\x1b[2K", start: "\x1b[1A\r" })];
+
+    // When: rendered as text
+    const out = await runCal(false, [], events);
+
+    // Then: neither fallback path leaks control bytes
+    expect(hasByte(out, 0x1b)).toBe(false);
+    expect(hasByte(out, 0x0d)).toBe(false);
+  });
+
+  test("--json output still round-trips the original title", async () => {
+    // Given: the same hostile title
+    const events = [makeEvent({ title: HOSTILE_TITLE })];
+
+    // When: rendered as JSON
+    const out = await runCal(true, [], events);
+
+    // Then: JSON.stringify escaping is relied on and the value is unchanged
+    expect(hasByte(out, 0x1b)).toBe(false);
+    expect(JSON.parse(out)["2026-04-16"][0].title === HOSTILE_TITLE).toBe(true);
+  });
+});

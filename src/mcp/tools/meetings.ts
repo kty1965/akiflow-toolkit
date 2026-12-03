@@ -10,6 +10,7 @@
 import type { TaskCommandService } from "@core/services/task-command-service.ts";
 import type { TaskQueryService } from "@core/services/task-query-service.ts";
 import type { MeetingBrief, Recording } from "@core/types.ts";
+import { oneLine } from "@core/utils/sanitize-text.ts";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
@@ -75,7 +76,7 @@ export function formatRecordingsForLLM(recordings: Recording[]): string {
   const lines = recordings.map((r, i) => {
     const actionCount = r.actionItems.length;
     const actionNote = actionCount > 0 ? `, action items: ${actionCount}` : "";
-    return `${i + 1}. ${r.title} (${r.startTime} → ${r.endTime})${actionNote} {id: ${r.id}}`;
+    return `${i + 1}. ${oneLine(r.title)} (${oneLine(r.startTime)} → ${oneLine(r.endTime)})${actionNote} {id: ${oneLine(r.id)}}`;
   });
   return `## 회의 녹음 — ${recordings.length}건\n${lines.join("\n")}`;
 }
@@ -83,9 +84,9 @@ export function formatRecordingsForLLM(recordings: Recording[]): string {
 const TRANSCRIPT_PREVIEW_LINES = 10;
 
 export function formatRecordingDetailForLLM(recording: Recording): string {
-  const lines: string[] = [`## 회의: ${recording.title}`];
-  lines.push(`- id: ${recording.id}`);
-  lines.push(`- when: ${recording.startTime} → ${recording.endTime}`);
+  const lines: string[] = [`## 회의: ${oneLine(recording.title)}`];
+  lines.push(`- id: ${oneLine(recording.id)}`);
+  lines.push(`- when: ${oneLine(recording.startTime)} → ${oneLine(recording.endTime)}`);
   lines.push("");
   lines.push("### 요약");
   lines.push(recording.summary ?? "(요약 없음)");
@@ -96,8 +97,8 @@ export function formatRecordingDetailForLLM(recording: Recording): string {
     lines.push("(없음)");
   } else {
     for (const item of recording.actionItems) {
-      const due = item.dueDate ? ` (due: ${item.dueDate})` : "";
-      lines.push(`- ${item.title}${due} {action_item_id: ${item.id}}`);
+      const due = item.dueDate ? ` (due: ${oneLine(item.dueDate)})` : "";
+      lines.push(`- ${oneLine(item.title)}${due} {action_item_id: ${oneLine(item.id)}}`);
     }
   }
 
@@ -105,7 +106,7 @@ export function formatRecordingDetailForLLM(recording: Recording): string {
     lines.push("");
     lines.push(`### 녹취록 미리보기 (처음 ${TRANSCRIPT_PREVIEW_LINES}건 / 전체 ${recording.transcript.length}건)`);
     for (const entry of recording.transcript.slice(0, TRANSCRIPT_PREVIEW_LINES)) {
-      lines.push(`- ${entry.speakerName}: ${entry.paragraph}`);
+      lines.push(`- ${oneLine(entry.speakerName)}: ${oneLine(entry.paragraph)}`);
     }
   }
 
@@ -116,13 +117,13 @@ export function formatMeetingBriefsForLLM(briefs: MeetingBrief[]): string {
   if (briefs.length === 0) {
     return `## 회의 브리프\n브리프가 없습니다. ${NO_ADDON_HINT}`;
   }
-  const lines = briefs.map((b, i) => `${i + 1}. event:${b.originEventId ?? "?"} {id: ${b.id}}`);
+  const lines = briefs.map((b, i) => `${i + 1}. event:${oneLine(b.originEventId ?? "?")} {id: ${oneLine(b.id)}}`);
   return `## 회의 브리프 — ${briefs.length}건\n${lines.join("\n")}`;
 }
 
 export function formatMeetingBriefDetailForLLM(brief: MeetingBrief): string {
-  const lines: string[] = [`## 브리프: ${brief.id}`];
-  if (brief.originEventId) lines.push(`- event: ${brief.originEventId}`);
+  const lines: string[] = [`## 브리프: ${oneLine(brief.id)}`];
+  if (brief.originEventId) lines.push(`- event: ${oneLine(brief.originEventId)}`);
   lines.push("");
   lines.push("### 내용");
   lines.push(brief.data ? JSON.stringify(brief.data, null, 2) : "(내용 없음)");
@@ -215,7 +216,7 @@ export function registerMeetingTools(server: McpServer, components: MeetingTools
     async (args) => {
       try {
         const result = await components.taskCommand.createTaskFromActionItem(args.recording_id, args.action_item_id);
-        const label = result.title ?? result.id ?? "(생성됨)";
+        const label = oneLine(result.title ?? result.id ?? "(생성됨)");
         return { content: [{ type: "text" as const, text: `Created task from action item: ${label}` }] };
       } catch (err) {
         return errorResult("action item → 태스크 생성", err);

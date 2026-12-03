@@ -8,6 +8,7 @@ import { ValidationError } from "@core/errors/index.ts";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
 import type { CreateTaskInput } from "@core/services/task-command-service.ts";
 import type { Task } from "@core/types.ts";
+import { sanitizeForTerminal } from "@core/utils/sanitize-text.ts";
 import { defineCommand } from "citty";
 import { handleCliError } from "../app.ts";
 
@@ -139,5 +140,5 @@ export function formatBlock(task: Task, input: CreateTaskInput): string {
   const title = task.title ?? input.title;
   const when = input.datetime ?? input.date ?? "(unscheduled)";
   const durationMin = Math.round((input.duration ?? 0) / 60_000);
-  return `Blocked ${shortId}: ${title} @ ${when} (${durationMin}m)`;
+  return sanitizeForTerminal(`Blocked ${shortId}: ${title} @ ${when} (${durationMin}m)`);
 }

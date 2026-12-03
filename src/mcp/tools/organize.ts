@@ -8,6 +8,7 @@
 
 import type { TaskQueryService } from "@core/services/task-query-service.ts";
 import type { Label, Tag } from "@core/types.ts";
+import { oneLine } from "@core/utils/sanitize-text.ts";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
 export interface OrganizeToolsDeps {
@@ -41,8 +42,8 @@ export function formatLabelsForLLM(labels: Label[], heading: string): string {
     return `## ${heading}\n등록된 항목이 없습니다.`;
   }
   const lines = labels.map((l, i) => {
-    const color = l.color ? ` (color:${l.color})` : "";
-    return `${i + 1}. ${l.name} [${l.id}]${color}`;
+    const color = l.color ? ` (color:${oneLine(l.color)})` : "";
+    return `${i + 1}. ${oneLine(l.name)} [${oneLine(l.id)}]${color}`;
   });
   return `## ${heading} — ${labels.length}건\n${lines.join("\n")}`;
 }
@@ -51,7 +52,7 @@ export function formatTagsForLLM(tags: Tag[]): string {
   if (tags.length === 0) {
     return "## 태그\n등록된 태그가 없습니다.";
   }
-  const lines = tags.map((t, i) => `${i + 1}. #${t.name} [${t.id}]`);
+  const lines = tags.map((t, i) => `${i + 1}. #${oneLine(t.name)} [${oneLine(t.id)}]`);
   return `## 태그 — ${tags.length}건\n${lines.join("\n")}`;
 }
 

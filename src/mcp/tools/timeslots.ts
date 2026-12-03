@@ -8,6 +8,7 @@
 import type { TaskCommandService } from "@core/services/task-command-service.ts";
 import type { TaskQueryService } from "@core/services/task-query-service.ts";
 import type { TimeSlot } from "@core/types.ts";
+import { oneLine } from "@core/utils/sanitize-text.ts";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
@@ -50,23 +51,30 @@ export function formatTimeSlotsForLLM(slots: TimeSlot[], range: string): string 
     return `## 타임 슬롯 — ${range}\n타임 슬롯이 없습니다.`;
   }
   const lines = slots.map((s, i) => {
-    const title = s.title ?? "(no title)";
-    const cal = s.calendarId ? ` [cal:${s.calendarId}]` : "";
-    return `${i + 1}. ${title} (${s.start} → ${s.end})${cal} {id: ${s.id}}`;
+    const cal = s.calendarId ? ` [cal:${oneLine(s.calendarId)}]` : "";
+    return `${i + 1}. ${formatSlotSummary(s)}${cal} ${formatSlotIdTag(s)}`;
   });
   return `## 타임 슬롯 — ${range} — ${slots.length}건\n${lines.join("\n")}`;
 }
 
+function formatSlotSummary(slot: TimeSlot): string {
+  return `${oneLine(slot.title ?? "(no title)")} (${oneLine(slot.start)} → ${oneLine(slot.end)})`;
+}
+
+function formatSlotIdTag(slot: TimeSlot): string {
+  return `{id: ${oneLine(slot.id)}}`;
+}
+
 export function formatCreatedTimeSlotForLLM(slot: TimeSlot): string {
-  return `Created: ${slot.title ?? "(no title)"} (${slot.start} → ${slot.end}) {id: ${slot.id}}`;
+  return `Created: ${formatSlotSummary(slot)} ${formatSlotIdTag(slot)}`;
 }
 
 export function formatUpdatedTimeSlotForLLM(slot: TimeSlot): string {
-  return `Updated: ${slot.title ?? "(no title)"} (${slot.start} → ${slot.end}) {id: ${slot.id}}`;
+  return `Updated: ${formatSlotSummary(slot)} ${formatSlotIdTag(slot)}`;
 }
 
 export function formatDeletedTimeSlotForLLM(slot: TimeSlot): string {
-  return `Deleted: ${slot.title ?? "(no title)"} (${slot.start} → ${slot.end}) {id: ${slot.id}}`;
+  return `Deleted: ${formatSlotSummary(slot)} ${formatSlotIdTag(slot)}`;
 }
 
 export function todayIso(): string {

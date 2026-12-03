@@ -6,6 +6,7 @@ import { ValidationError } from "@core/errors/index.ts";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
 import type { CreateTaskInput } from "@core/services/task-command-service.ts";
 import type { Task } from "@core/types.ts";
+import { sanitizeForTerminal } from "@core/utils/sanitize-text.ts";
 import * as chrono from "chrono-node";
 import { defineCommand } from "citty";
 import { handleCliError } from "../app.ts";
@@ -208,5 +209,5 @@ function toIsoDate(date: Date): string {
 export function formatCreated(task: Task): string {
   const shortId = task.id.slice(0, 8);
   const when = task.datetime ?? task.date ?? "(inbox)";
-  return `Created task ${shortId}: ${task.title ?? "(untitled)"} @ ${when}`;
+  return sanitizeForTerminal(`Created task ${shortId}: ${task.title ?? "(untitled)"} @ ${when}`);
 }

@@ -5,6 +5,7 @@ import {
   type CliWriter,
   collectRepeatedFlag,
   createAddCommand,
+  formatCreated,
   parseDurationMs,
   resolveDate,
   type TaskCommandApi,
@@ -319,5 +320,20 @@ describe("createAddCommand", () => {
     const parsed = JSON.parse(chunks.join(""));
     expect(parsed.id).toBe("11111111-2222-3333-4444-555555555555");
     expect(parsed.title).toBe("review");
+  });
+});
+
+describe("formatCreated — control sequences in server text", () => {
+  test("carries no ESC or CR byte from the title the server echoes back", () => {
+    // Given: a created task whose returned title and datetime embed OSC 52, BEL, CSI and a bare CR
+    const task = makeTask({ title: "Note\x1b]52;c;AAAA\x07\rSpoof", datetime: "2026-04-16T09:00\x1b[2K" });
+
+    // When: echoed after creation
+    const bytes = Buffer.from(formatCreated(task), "utf8");
+
+    // Then: no control byte reaches the terminal
+    expect(bytes.includes(0x1b)).toBe(false);
+    expect(bytes.includes(0x0d)).toBe(false);
+    expect(bytes.includes(0x07)).toBe(false);
   });
 });

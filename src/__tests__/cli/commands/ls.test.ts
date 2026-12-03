@@ -309,3 +309,70 @@ describe("createLsCommand", () => {
     expect(calls.listTasks).toHaveLength(0);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Server text containing terminal control sequences
+// ---------------------------------------------------------------------------
+
+const HOSTILE_TITLE = "Pay rent\x1b]52;c;AAAA\x07\r  1 09:00 spoofed";
+
+function hasByte(out: string, byte: number): boolean {
+  return Buffer.from(out, "utf8").includes(byte);
+}
+
+describe("createLsCommand — control sequences in server text", () => {
+  async function runLs(tasks: Task[], json: boolean): Promise<string> {
+    const { service } = createFakeTaskQuery({ listTasks: async () => tasks });
+    const { cache } = createFakeCache();
+    const { stream, chunks } = capturingStream();
+    const cmd = createLsCommand(
+      { taskQuery: service, cache, logger: silentLogger() },
+      { stdout: stream, now: () => new Date("2026-04-16T10:00:00.000Z") },
+    );
+    await cmd.run?.({
+      rawArgs: json ? ["--json"] : [],
+      args: { _: [], inbox: false, done: false, all: false, today: false, json },
+      cmd,
+    });
+    return chunks.join("");
+  }
+
+  test("text output carries no ESC or CR byte from a task title or project id", async () => {
+    // Given: a shared task whose title and project id embed OSC 52, BEL and a bare CR
+    const tasks = [makeTask({ title: HOSTILE_TITLE, listId: "lst\x1b[2K\r" })];
+
+    // When: listed as text
+    const out = await runLs(tasks, false);
+
+    // Then: the control bytes are gone and the rest of the title is still shown
+    expect(hasByte(out, 0x1b)).toBe(false);
+    expect(hasByte(out, 0x0d)).toBe(false);
+    expect(hasByte(out, 0x07)).toBe(false);
+    expect(out.includes("Pay rent")).toBe(true);
+    expect(out.includes("�")).toBe(true);
+  });
+
+  test("a newline in a title cannot draw an extra numbered row", async () => {
+    // Given: one task whose title carries a newline followed by a fake row
+    const tasks = [makeTask({ title: "Pay rent\n  2 09:00 spoofed" })];
+
+    // When: listed as text
+    const out = await runLs(tasks, false);
+
+    // Then: the title stays on its own row and no line starts with the forged number
+    expect(out.split("\n").some((line) => line.trimStart().startsWith("2 09:00"))).toBe(false);
+    expect(out.includes("Pay rent   2 09:00 spoofed")).toBe(true);
+  });
+
+  test("--json output still round-trips the original title", async () => {
+    // Given: the same hostile title
+    const tasks = [makeTask({ title: HOSTILE_TITLE })];
+
+    // When: listed as JSON
+    const out = await runLs(tasks, true);
+
+    // Then: JSON escaping is left to JSON.stringify and the value is unchanged
+    expect(hasByte(out, 0x1b)).toBe(false);
+    expect(JSON.parse(out)[0].title === HOSTILE_TITLE).toBe(true);
+  });
+});

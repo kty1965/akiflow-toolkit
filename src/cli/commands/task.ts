@@ -11,6 +11,7 @@ import type { CreateTaskInput, UpdateTaskInput } from "@core/services/task-comma
 import { duplicateTask } from "@core/services/task-duplicate.ts";
 import type { Task } from "@core/types.ts";
 import { resolveTaskId } from "@core/utils/resolve-task-id.ts";
+import { sanitizeForTerminal } from "@core/utils/sanitize-text.ts";
 import * as chrono from "chrono-node";
 import { defineCommand } from "citty";
 import { RRule } from "rrule";
@@ -518,5 +519,5 @@ export function formatUpdated(verb: string, task: Task): string {
   const shortId = task.id.slice(0, 8);
   const when = task.datetime ?? task.date ?? "(inbox)";
   const title = task.title ?? "(untitled)";
-  return `${verb} task ${shortId}: ${title} @ ${when}`;
+  return sanitizeForTerminal(`${verb} task ${shortId}: ${title} @ ${when}`);
 }
