@@ -47,7 +47,7 @@ describe("oneLine", () => {
   });
 
   test("collapses tabs, other C0/C1 controls and Unicode line separators", () => {
-    expect(oneLine("a\tb\x1b[2Kc\x85d e f\x7fg")).toBe("a b [2Kc d e f g");
+    expect(oneLine("a\tb\x1b[2Kc\x85d e f\x7fg")).toBe("a b (2Kc d e f g");
   });
 
   test("swaps braces for parentheses so text cannot imitate a row tag", () => {
@@ -56,8 +56,13 @@ describe("oneLine", () => {
     );
   });
 
+  test("swaps square brackets for parentheses so text cannot open, close or imitate a bracket tag", () => {
+    expect(oneLine("Sync [cal:forged]")).toBe("Sync (cal:forged)");
+    expect(oneLine("real] [project: forged")).toBe("real) (project: forged");
+  });
+
   test("leaves ordinary single-line text unchanged", () => {
-    const text = "Weekly sync — 회의 [cal:primary] (10:00 → 11:00)";
+    const text = "Weekly sync — 회의 #prep (10:00 → 11:00)";
 
     expect(oneLine(text)).toBe(text);
   });

@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { IndexedDbReader } from "@adapters/browser/indexeddb-reader.ts";
+import { INDEXEDDB_MAX_FILE_BYTES, IndexedDbReader } from "@adapters/browser/indexeddb-reader.ts";
 import type { BrowserProfile } from "@core/browser-paths.ts";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
 
@@ -266,6 +266,76 @@ describe("IndexedDbReader", () => {
 
       // When / Then: returns null gracefully instead of iterating nothing
       expect(await reader.extract()).toBeNull();
+    });
+  });
+
+  describe("scan bounds", () => {
+    test("a long run of base64url characters and dots is scanned in linear time and yields no token", {
+      timeout: 20_000,
+    }, async () => {
+      // Given: about 350 KiB of "eyJ" runs that never form a JWT; the old regex took seconds on this
+      const run = "eyJ".repeat(40_000);
+      await writeFile(join(dbDir, "000001.log"), `${run}.${run}.\x01${run}`);
+      const reader = new IndexedDbReader(makeProfile(dbDir), silentLogger);
+
+      // When
+      const started = performance.now();
+      const result = await reader.extract();
+      const elapsed = performance.now() - started;
+
+      // Then
+      expect(result).toBeNull();
+      expect(elapsed).toBeLessThan(500);
+    });
+
+    test("a file over the size cap is skipped and the rest of the store is still read", async () => {
+      // Given: a sparse file just over the cap holding the newer token, and a small file holding the older one
+      const now = Math.floor(Date.now() / 1000);
+      const inOversized = buildJwt(now + 7200);
+      const inSmall = buildJwt(now + 600);
+      const oversized = join(dbDir, "000001.log");
+      await writeFile(oversized, ` ${inOversized} `);
+      await truncate(oversized, INDEXEDDB_MAX_FILE_BYTES + 1);
+      await writeFile(join(dbDir, "000002.ldb"), inSmall);
+
+      // When
+      const result = await new IndexedDbReader(makeProfile(dbDir), silentLogger).extract();
+
+      // Then: only the small file's token was seen
+      expect(result?.accessToken).toBe(inSmall);
+    });
+
+    test("a file exactly at the size cap is still read", async () => {
+      // Given
+      const jwt = buildJwt(Math.floor(Date.now() / 1000) + 3600);
+      const atCap = join(dbDir, "000001.log");
+      await writeFile(atCap, ` ${jwt} `);
+      await truncate(atCap, INDEXEDDB_MAX_FILE_BYTES);
+
+      // When / Then
+      expect((await new IndexedDbReader(makeProfile(dbDir), silentLogger).extract())?.accessToken).toBe(jwt);
+    });
+
+    test("concurrent extract calls share one walk, and a later call walks again", async () => {
+      // Given: a store with a token, and a logger that records one "found token" line per walk
+      const jwt = buildJwt(Math.floor(Date.now() / 1000) + 3600);
+      await writeFile(join(dbDir, "000001.log"), jwt);
+      const found: string[] = [];
+      const reader = new IndexedDbReader(makeProfile(dbDir), { ...silentLogger, info: (msg) => found.push(msg) });
+
+      // When: two callers ask at once
+      const [first, second] = await Promise.all([reader.extract(), reader.extract()]);
+
+      // Then: one walk, one result for both
+      expect(found).toHaveLength(1);
+      expect(first?.accessToken).toBe(jwt);
+      expect(second).toBe(first);
+
+      // When: a caller asks after that walk settled
+      await reader.extract();
+
+      // Then: the result is not cached; the store is read again
+      expect(found).toHaveLength(2);
     });
   });
 });

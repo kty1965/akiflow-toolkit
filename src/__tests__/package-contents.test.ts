@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { MCP_HTTP_MIN_BUN_VERSION } from "@mcp/http-server.ts";
 
 const ROOT = join(import.meta.dir, "..", "..");
 
@@ -16,6 +17,15 @@ describe("npm package contents", () => {
     // Then: no directory glob that would sweep compiled binaries into the tarball
     expect(pkg.files.sort()).toEqual(["LICENSE", "README.en.md", "README.md", "dist/index.js"]);
     expect(Object.values(pkg.bin).map((p) => p.replace(/^\.\//, ""))).toEqual(["dist/index.js"]);
+  });
+
+  test("engines.bun admits only the Bun line the HTTP server's security bounds are tested on", () => {
+    // Given: the declared runtime range
+    const pkg = JSON.parse(read("package.json")) as { engines: { bun: string } };
+
+    // Then: the floor is 1.4.0, the same one af --mcp --http warns below
+    expect(pkg.engines.bun).toBe(">=1.4.0");
+    expect(pkg.engines.bun).toBe(`>=${MCP_HTTP_MIN_BUN_VERSION}`);
   });
 
   test("release downloads compiled binaries outside dist/", () => {
