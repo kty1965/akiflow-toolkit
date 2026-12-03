@@ -18,6 +18,11 @@ export const MCP_HTTP_PATH = "/mcp";
 // HTTP transport applies on /mcp, so no tool call it accepts is refused here,
 // and no other route can be made to buffer more.
 export const MCP_HTTP_MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024;
+// Bun's 10s default would cut off slow tool calls that retry the API.
+export const MCP_HTTP_IDLE_TIMEOUT_SECONDS = 255;
+// Every client shares this one server, so a caller that has not shown a
+// credential must not hold a connection for the 255 s a tool call may need.
+export const MCP_HTTP_PRE_AUTH_TIMEOUT_SECONDS = 10;
 
 export function resolveMcpHttpPort(env: NodeJS.ProcessEnv = process.env): number {
   const port = Number(env.AF_MCP_HTTP_PORT);
@@ -29,8 +34,20 @@ export interface McpHttpServerOptions {
   port?: number;
 }
 
-export function createMcpHttpHandler(components: AppComponents, token: string): (req: Request) => Promise<Response> {
-  return async (req) => {
+export interface RequestTimeouts {
+  timeout(req: Request, seconds: number): void;
+}
+
+export type McpHttpHandler = (req: Request, server?: RequestTimeouts) => Promise<Response>;
+
+export function createMcpHttpHandler(
+  components: AppComponents,
+  token: string,
+  options: { preAuthTimeoutSeconds?: number } = {},
+): McpHttpHandler {
+  const preAuthTimeoutSeconds = options.preAuthTimeoutSeconds ?? MCP_HTTP_PRE_AUTH_TIMEOUT_SECONDS;
+  return async (req, httpServer) => {
+    httpServer?.timeout(req, preAuthTimeoutSeconds);
     const { pathname } = new URL(req.url);
     if (pathname === MCP_AUTH_CHALLENGE_PATH) return answerAuthChallenge(req, token);
     if (pathname !== MCP_HTTP_PATH) {
@@ -39,6 +56,7 @@ export function createMcpHttpHandler(components: AppComponents, token: string): 
     if (!isAuthorizedRequest(req, token, Date.now() / 1000)) {
       return new Response("Unauthorized", { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
     }
+    httpServer?.timeout(req, MCP_HTTP_IDLE_TIMEOUT_SECONDS);
     // Stateless mode has no standalone SSE stream or session to delete; the
     // spec lets servers answer both with 405.
     if (req.method !== "POST") {
@@ -64,14 +82,13 @@ export function createMcpHttpHandler(components: AppComponents, token: string): 
 export function listenMcpHttp(options: {
   hostname: string;
   port: number;
-  fetch: (req: Request) => Promise<Response>;
+  fetch: McpHttpHandler;
 }): ReturnType<typeof Bun.serve> {
   return Bun.serve({
     hostname: options.hostname,
     port: options.port,
     reusePort: false,
-    // Bun's 10s default would cut off slow tool calls that retry the API.
-    idleTimeout: 255,
+    idleTimeout: MCP_HTTP_IDLE_TIMEOUT_SECONDS,
     maxRequestBodySize: MCP_HTTP_MAX_REQUEST_BODY_BYTES,
     fetch: options.fetch,
   });

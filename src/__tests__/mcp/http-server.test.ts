@@ -3,7 +3,13 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { composeApp } from "@composition";
-import { createMcpHttpHandler, MCP_HTTP_PATH } from "@mcp/http-server.ts";
+import { createNonce, MCP_AUTH_CHALLENGE_PATH } from "@mcp/http-auth.ts";
+import {
+  createMcpHttpHandler,
+  MCP_HTTP_IDLE_TIMEOUT_SECONDS,
+  MCP_HTTP_PATH,
+  MCP_HTTP_PRE_AUTH_TIMEOUT_SECONDS,
+} from "@mcp/http-server.ts";
 import { httpTokenPath, readOrCreateHttpToken } from "@mcp/http-token.ts";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -101,6 +107,67 @@ describe("MCP HTTP server", () => {
 
       // Then: not found
       expect(res.status).toBe(404);
+    });
+  });
+
+  describe("connection timeouts", () => {
+    /** Runs one request through the handler and returns the timeouts it set, in order. */
+    async function timeoutsFor(request: Request, options?: { preAuthTimeoutSeconds?: number }) {
+      const handler = createMcpHttpHandler(composeApp(), token, options);
+      const set: number[] = [];
+      const res = await handler(request, {
+        timeout(req, seconds) {
+          expect(req).toBe(request);
+          set.push(seconds);
+        },
+      });
+      return { status: res.status, set };
+    }
+
+    test("the challenge, a 401 and a 404 keep only the short pre-auth timeout", async () => {
+      // Given: three requests that show no credential
+      const challenge = new Request(new URL(MCP_AUTH_CHALLENGE_PATH, baseUrl), {
+        method: "POST",
+        body: JSON.stringify({ nonce: createNonce() }),
+      });
+      const unauthorized = new Request(baseUrl, { method: "POST", body: "{}" });
+      const elsewhere = new Request(new URL("/other", baseUrl));
+
+      // When/Then
+      expect(await timeoutsFor(challenge)).toEqual({ status: 200, set: [MCP_HTTP_PRE_AUTH_TIMEOUT_SECONDS] });
+      expect(await timeoutsFor(unauthorized)).toEqual({ status: 401, set: [MCP_HTTP_PRE_AUTH_TIMEOUT_SECONDS] });
+      expect(await timeoutsFor(elsewhere)).toEqual({ status: 404, set: [MCP_HTTP_PRE_AUTH_TIMEOUT_SECONDS] });
+      expect(MCP_HTTP_PRE_AUTH_TIMEOUT_SECONDS).toBeLessThanOrEqual(10);
+    });
+
+    test("an authorized MCP request gets the long timeout back for slow tool calls", async () => {
+      // Given: an authorized tool request
+      const request = new Request(baseUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+
+      // When
+      const result = await timeoutsFor(request);
+
+      // Then: short until the credential checks out, then the server-wide idle timeout
+      expect(result).toEqual({ status: 200, set: [MCP_HTTP_PRE_AUTH_TIMEOUT_SECONDS, MCP_HTTP_IDLE_TIMEOUT_SECONDS] });
+      expect(MCP_HTTP_IDLE_TIMEOUT_SECONDS).toBe(255);
+    });
+
+    test("the pre-auth timeout can be set per handler", async () => {
+      // Given/When
+      const result = await timeoutsFor(new Request(baseUrl, { method: "POST", body: "{}" }), {
+        preAuthTimeoutSeconds: 1,
+      });
+
+      // Then
+      expect(result).toEqual({ status: 401, set: [1] });
     });
   });
 
