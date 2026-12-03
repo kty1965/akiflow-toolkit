@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { composeApp } from "@composition";
@@ -453,6 +454,74 @@ describe("HTTP server identity (ADR-0022) end to end", () => {
 
       // Then: 413 from the server itself, not the 401 the /mcp route would answer
       expect(res.status).toBe(413);
+    });
+  });
+
+  describe("connection timeouts before authentication", () => {
+    const GIVE_UP_MS = 10_000;
+
+    interface RawConnection {
+      /** Milliseconds from connect until the server closed it, or Infinity if it was still open at GIVE_UP_MS. */
+      closedAfter: Promise<number>;
+      isOpen: () => boolean;
+      destroy: () => void;
+    }
+
+    function openRaw(port: number, request: string): RawConnection {
+      const started = Date.now();
+      const socket = createConnection({ host: "127.0.0.1", port });
+      let open = true;
+      const closedAfter = new Promise<number>((resolveClose) => {
+        const giveUp = setTimeout(() => resolveClose(Number.POSITIVE_INFINITY), GIVE_UP_MS);
+        socket.on("close", () => {
+          open = false;
+          clearTimeout(giveUp);
+          resolveClose(Date.now() - started);
+        });
+      });
+      socket.on("error", () => {});
+      // Node reports the server's close only once the response bytes before it are read.
+      socket.resume();
+      socket.on("connect", () => socket.write(request));
+      return { closedAfter, isOpen: () => open, destroy: () => socket.destroy() };
+    }
+
+    test("a stalled challenge and an idle 401 are closed, while an authorized connection stays open", {
+      timeout: 20_000,
+    }, async () => {
+      // Given: a server whose pre-auth timeout is 1 s instead of 10 s, to keep the test short
+      const shortLived = listenMcpHttp({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch: createMcpHttpHandler(composeApp(), token, { preAuthTimeoutSeconds: 1 }),
+      });
+      const port = shortLived.port as number;
+
+      // When: a challenge whose chunked body never ends, a 401 left idle, and an authorized request left idle
+      const challenge = openRaw(
+        port,
+        `POST ${MCP_AUTH_CHALLENGE_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{"non\r\n`,
+      );
+      const unauthorized = openRaw(port, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}");
+      const authorized = openRaw(
+        port,
+        `GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${token}\r\n\r\n`,
+      );
+
+      try {
+        // Then: the server closes both pre-auth connections itself, within Bun's timer granularity of a few seconds
+        const [challengeClosed, unauthorizedClosed] = await Promise.all([
+          challenge.closedAfter,
+          unauthorized.closedAfter,
+        ]);
+        expect(challengeClosed).toBeLessThan(GIVE_UP_MS);
+        expect(unauthorizedClosed).toBeLessThan(GIVE_UP_MS);
+        // Then: the authorized connection keeps the long idle timeout
+        expect(authorized.isOpen()).toBe(true);
+      } finally {
+        for (const conn of [challenge, unauthorized, authorized]) conn.destroy();
+        await shortLived.stop(true);
+      }
     });
   });
 

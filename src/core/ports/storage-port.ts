@@ -5,6 +5,7 @@ export interface Credentials {
   expiresAt: number;
   savedAt: string;
   source: "indexeddb" | "cookie" | "cdp" | "manual";
+  accountId?: string;
 }
 
 export interface StoragePort {

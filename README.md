@@ -234,6 +234,7 @@ user 서비스는 로그아웃하면 멈춥니다. 계속 띄우려면 lingering
 - **파일 위치**: 인증 정보는 `~/.config/akiflow/auth.json`, HTTP 서버 토큰은 `~/.config/akiflow/mcp-http-token` 입니다. 토큰을 바꿀 때는 파일을 지우지 말고 `af service rotate-token` 을 쓰세요. headersHelper 로 설정한 Claude Code 는 다시 설정할 필요가 없습니다.
 - **로그 레벨**: 서비스는 `LOG_LEVEL=info` 로 시작 줄을 로그에 남깁니다. 디버깅할 때는 unit(`Environment=LOG_LEVEL=debug` 후 `daemon-reload`)이나 macOS plist 에서 `debug` 로 바꾸고 재시작합니다. `af service install` 을 다시 실행하면 `info` 로 돌아갑니다.
 - **CLI 인증과 브라우저 로그인은 별개입니다.** `af auth` 로 다시 인증해도 다른 브라우저 세션(예: 브라우저 자동화 도구)이 로그인되지는 않습니다.
+- **af 는 한 Akiflow 계정에 머뭅니다.** 자동 복구(MCP keep-alive, 401 뒤 재시도)는 다른 계정의 브라우저 토큰을 거부하고 경고만 남깁니다. 계정을 바꾸려면 `af auth refresh` 를 실행하세요. 저장하기 전에 `Switching Akiflow account: <이전> -> <새 계정>` 을 출력합니다.
 
 ### 인증 확인
 
