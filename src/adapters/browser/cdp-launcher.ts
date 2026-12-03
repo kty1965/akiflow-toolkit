@@ -75,15 +75,29 @@ function isAkiflowPageUrl(url: string | null): boolean {
   }
 }
 
-// validateTokenFn only proves a token works, so a token any other origin
-// serves on the login tab (an attacker's own account) would pass it.
-function isAkiflowTokenSource(url: string): boolean {
+function isHttpsAkiflowUrl(url: string): boolean {
   try {
     const parsed = new URL(url);
     return parsed.protocol === "https:" && isAkiflowHost(parsed.hostname);
   } catch {
     return false;
   }
+}
+
+const APP_REQUEST_TYPES: ReadonlySet<string> = new Set(["XHR", "Fetch"]);
+
+// validateTokenFn only proves a token works, so an attacker's own account
+// would pass it, and an Akiflow response URL is no proof either: a page in the
+// login tab can form-POST its own refresh token to Akiflow's refresh endpoint.
+// Only script requests that an Akiflow document sent may hand over a token.
+function isAkiflowAppRequest(params: Record<string, unknown> | null): boolean {
+  if (!APP_REQUEST_TYPES.has(readString(params, "type") ?? "")) return false;
+  if (!isHttpsAkiflowUrl(readString(params, "documentURL") ?? "")) return false;
+  const headers = readObject(readObject(params, "request"), "headers") ?? {};
+  const originKey = Object.keys(headers).find((key) => key.toLowerCase() === "origin");
+  if (originKey === undefined) return true;
+  const origin = headers[originKey];
+  return typeof origin === "string" && isHttpsAkiflowUrl(origin);
 }
 
 // --- Injection-friendly minimal interfaces --------------------------------
@@ -411,13 +425,15 @@ export class CdpBrowserLogin {
 
   /**
    * Wait until a token is available, from either source, and resolve with it:
-   *   - a token-bearing network response (CDP Network domain), or
+   *   - a token-bearing response to an XHR/fetch an Akiflow page sent, or
    *   - the web app's IndexedDB account record, polled via Runtime.evaluate.
    * Rejects on timeout, ws close, or ws error.
    */
   waitForLogin(ws: MinimalWebSocket, timeoutMs: number = this.loginTimeoutMs): Promise<ExtractedToken> {
     return new Promise<ExtractedToken>((resolve, reject) => {
       let nextCmdId = 0;
+      // requestIds whose Network.requestWillBeSent passed isAkiflowAppRequest()
+      const appRequests = new Set<string>();
       // requestId -> response url for endpoints we care about
       const trackedRequests = new Map<string, string>();
       // command id -> requestId, for matching getResponseBody replies
@@ -487,13 +503,24 @@ export class CdpBrowserLogin {
         if (!isObject(msg)) return;
 
         const method = readString(msg, "method");
+        if (method === "Network.requestWillBeSent") {
+          const params = readObject(msg, "params");
+          const requestId = readString(params, "requestId");
+          if (!requestId) return;
+          // A redirect re-sends the same requestId, so each hop is judged again.
+          if (isAkiflowAppRequest(params)) appRequests.add(requestId);
+          else appRequests.delete(requestId);
+          return;
+        }
+
         if (method === "Network.responseReceived") {
           const params = readObject(msg, "params");
           const requestId = readString(params, "requestId");
           const response = readObject(params, "response");
           const url = readString(response, "url") ?? "";
           const mimeType = readString(response, "mimeType") ?? "";
-          if (!isAkiflowTokenSource(url)) return;
+          if (!requestId || !appRequests.delete(requestId)) return;
+          if (!isHttpsAkiflowUrl(url)) return;
           // Known endpoints are a fast-path hint, not a gate: any JSON response
           // from an Akiflow https origin is a candidate, since we can't be sure
           // which endpoint the SPA uses for a first-time (no prior
@@ -502,7 +529,7 @@ export class CdpBrowserLogin {
           // (parseTokenBody) — false positives here just get silently
           // discarded below, so the path match stays safe to widen.
           const isCandidate = TOKEN_URL_PATTERNS.some((p) => url.includes(p)) || mimeType.includes("json");
-          if (requestId && isCandidate) {
+          if (isCandidate) {
             trackedRequests.set(requestId, url);
           }
           return;
@@ -511,9 +538,20 @@ export class CdpBrowserLogin {
         if (method === "Network.loadingFinished") {
           const params = readObject(msg, "params");
           const requestId = readString(params, "requestId");
-          if (requestId && trackedRequests.has(requestId)) {
+          if (!requestId) return;
+          appRequests.delete(requestId);
+          if (trackedRequests.has(requestId)) {
             const cmdId = send("Network.getResponseBody", { requestId });
             pendingBodyCmds.set(cmdId, requestId);
+          }
+          return;
+        }
+
+        if (method === "Network.loadingFailed") {
+          const requestId = readString(readObject(msg, "params"), "requestId");
+          if (requestId) {
+            appRequests.delete(requestId);
+            trackedRequests.delete(requestId);
           }
           return;
         }
