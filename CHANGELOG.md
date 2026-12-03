@@ -1,3 +1,10 @@
+## [1.10.1](https://github.com/kty1965/akiflow-toolkit/compare/v1.10.0...v1.10.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* **cli:** redact the bearer token in the setup overwrite prompt ([9c0c130](https://github.com/kty1965/akiflow-toolkit/commit/9c0c13030e1a42a9c710ca745e0e25468747086a))
+
 # [1.10.0](https://github.com/kty1965/akiflow-toolkit/compare/v1.9.0...v1.10.0) (2026-12-03)
 
 
