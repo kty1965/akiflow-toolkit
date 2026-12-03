@@ -70,6 +70,19 @@ describe("formatLabelsText", () => {
     expect(text).toContain("[a]");
     expect(text).toContain("[b]");
   });
+
+  test("carries no ESC or CR byte from a shared project's name, color or id", () => {
+    // Given: a label whose fields embed OSC 52, BEL, CSI and a bare CR
+    const label = makeLabel({ id: "lbl\x1b[2K", name: "Shared\x1b]52;c;AAAA\x07\r  1 Spoof", color: "#fff\x1b[1A" });
+
+    // When: formatted
+    const bytes = Buffer.from(formatLabelsText([label]), "utf8");
+
+    // Then: no control byte reaches the terminal
+    expect(bytes.includes(0x1b)).toBe(false);
+    expect(bytes.includes(0x0d)).toBe(false);
+    expect(bytes.includes(0x07)).toBe(false);
+  });
 });
 
 // ---------------------------------------------------------------------------

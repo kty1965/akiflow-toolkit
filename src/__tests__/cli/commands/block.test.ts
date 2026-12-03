@@ -4,6 +4,7 @@ import {
   buildBlockInput,
   type CliWriter,
   createBlockCommand,
+  formatBlock,
   parseBlockDuration,
   type TaskCommandApi,
 } from "@cli/commands/block.ts";
@@ -184,5 +185,20 @@ describe("createBlockCommand", () => {
     expect(payload.duration).toBe(3_600_000);
     expect(payload.datetime).toMatch(/T09:00:00$/);
     expect(chunks.join("")).toContain("Blocked");
+  });
+});
+
+describe("formatBlock — control sequences in server text", () => {
+  test("carries no ESC or CR byte from the title the server echoes back", () => {
+    // Given: a created block whose returned title embeds OSC 52, BEL and a bare CR
+    const task = makeTask({ title: "Focus\x1b]52;c;AAAA\x07\rSpoof" });
+
+    // When: echoed after creation
+    const bytes = Buffer.from(formatBlock(task, { title: "Focus", duration: 3_600_000 }), "utf8");
+
+    // Then: no control byte reaches the terminal
+    expect(bytes.includes(0x1b)).toBe(false);
+    expect(bytes.includes(0x0d)).toBe(false);
+    expect(bytes.includes(0x07)).toBe(false);
   });
 });

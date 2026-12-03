@@ -12,6 +12,7 @@ import {
   createTaskCommand,
   createUndoCommand,
   createUnshareCommand,
+  formatUpdated,
   parseDateFlag,
   resolveInput,
   type TaskCache,
@@ -1064,5 +1065,20 @@ describe("createTaskCommand", () => {
       "undo",
       "unshare",
     ]);
+  });
+});
+
+describe("formatUpdated — control sequences in server text", () => {
+  test("carries no ESC or CR byte from a shared task's title or schedule", () => {
+    // Given: a task whose title and date embed OSC 52, BEL, CSI and a bare CR
+    const task = makeTask({ title: "Shared\x1b]52;c;AAAA\x07\rSpoof", date: "2026-04-16\x1b[2K" });
+
+    // When: echoed after an edit
+    const bytes = Buffer.from(formatUpdated("Edited", task), "utf8");
+
+    // Then: no control byte reaches the terminal
+    expect(bytes.includes(0x1b)).toBe(false);
+    expect(bytes.includes(0x0d)).toBe(false);
+    expect(bytes.includes(0x07)).toBe(false);
   });
 });

@@ -7,6 +7,7 @@ import type { TaskCommandService } from "@core/services/task-command-service.ts"
 import type { TaskQueryService } from "@core/services/task-query-service.ts";
 import type { Calendar, CalendarEvent } from "@core/types.ts";
 import { computeFreeSlotsByDate, type FreeSlot } from "@core/utils/free-slots.ts";
+import { oneLine } from "@core/utils/sanitize-text.ts";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
@@ -85,7 +86,7 @@ export function formatEventsForLLM(events: CalendarEvent[], range: string): stri
   const lines = events
     .slice()
     .sort((a, b) => a.start.localeCompare(b.start))
-    .map((ev, i) => `${i + 1}. ${ev.title} (${ev.start} → ${ev.end}) [cal:${ev.calendarId}]`);
+    .map((ev, i) => `${i + 1}. ${oneLine(ev.title)} ${formatSpan(ev)} [cal:${oneLine(ev.calendarId)}]`);
   return `## 이벤트 — ${range} — ${events.length}건\n${lines.join("\n")}`;
 }
 
@@ -118,21 +119,29 @@ export function formatCalendarsForLLM(calendars: Calendar[]): string {
   }
   const lines = calendars.map((c, i) => {
     const readOnly = c.readOnly ? " (읽기 전용)" : "";
-    return `${i + 1}. ${c.name} [${c.provider}]${readOnly} {id: ${c.id}}`;
+    return `${i + 1}. ${oneLine(c.name)} [${oneLine(c.provider)}]${readOnly} {id: ${oneLine(c.id)}}`;
   });
   return `## 캘린더 — ${calendars.length}건\n${lines.join("\n")}`;
 }
 
+function formatSpan(event: CalendarEvent): string {
+  return `(${oneLine(event.start)} → ${oneLine(event.end)})`;
+}
+
+function formatEventWrite(verb: string, event: CalendarEvent): string {
+  return `${verb}: ${oneLine(event.title)} ${formatSpan(event)} {id: ${oneLine(event.id)}}`;
+}
+
 export function formatCreatedEventForLLM(event: CalendarEvent): string {
-  return `Created: ${event.title} (${event.start} → ${event.end}) {id: ${event.id}}`;
+  return formatEventWrite("Created", event);
 }
 
 export function formatUpdatedEventForLLM(event: CalendarEvent): string {
-  return `Updated: ${event.title} (${event.start} → ${event.end}) {id: ${event.id}}`;
+  return formatEventWrite("Updated", event);
 }
 
 export function formatDeletedEventForLLM(event: CalendarEvent): string {
-  return `Deleted: ${event.title} (${event.start} → ${event.end}) {id: ${event.id}}`;
+  return formatEventWrite("Deleted", event);
 }
 
 export function registerCalendarTools(server: McpServer, components: CalendarToolsDeps): void {

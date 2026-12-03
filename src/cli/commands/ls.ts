@@ -6,6 +6,7 @@
 import type { CachePort } from "@core/ports/cache-port.ts";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
 import type { Task, TaskQueryOptions } from "@core/types.ts";
+import { sanitizeForTerminal } from "@core/utils/sanitize-text.ts";
 import { defineCommand } from "citty";
 import { handleCliError } from "../app.ts";
 
@@ -143,7 +144,7 @@ function formatTaskLine(task: Task, shortId: number): string {
   const title = task.title ?? "(untitled)";
   const project = task.listId ? ` [${task.listId}]` : "";
   const done = task.done ? " ✓" : "";
-  return `${id} ${time} ${title}${project}${done}`;
+  return sanitizeForTerminal(`${id} ${time} ${title}${project}${done}`);
 }
 
 function formatTime(task: Task): string {

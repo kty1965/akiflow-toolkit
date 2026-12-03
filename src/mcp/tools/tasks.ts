@@ -11,6 +11,7 @@ import type { LoggerPort } from "@core/ports/logger-port.ts";
 import type { CreateTaskInput, UpdateTaskInput } from "@core/services/task-command-service.ts";
 import { duplicateTask } from "@core/services/task-duplicate.ts";
 import type { Task, TaskQueryOptions } from "@core/types.ts";
+import { oneLine } from "@core/utils/sanitize-text.ts";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
@@ -733,28 +734,32 @@ const NOTES_PREVIEW_LIMIT = 200;
 
 function formatNotesPreview(description: string | null): string | null {
   if (!description) return null;
-  const normalised = description.replace(/\s+/g, " ").trim();
+  const normalised = oneLine(description).replace(/\s+/g, " ").trim();
   if (!normalised) return null;
   if (normalised.length <= NOTES_PREVIEW_LIMIT) return normalised;
   return `${normalised.slice(0, NOTES_PREVIEW_LIMIT)}…`;
 }
 
+function joinOneLine(values: string[]): string {
+  return values.map((value) => oneLine(value)).join(", ");
+}
+
 export function formatTaskDetail(task: Task): string {
-  const title = task.title ?? "(untitled)";
+  const title = oneLine(task.title ?? "(untitled)");
   const lines: string[] = [`## Task: ${title}`];
-  lines.push(`- id: ${task.id}`);
+  lines.push(`- id: ${oneLine(task.id)}`);
   lines.push(`- when: ${formatWhen(task).trim() || "(inbox)"}`);
   if (task.duration) {
     const minutes = Math.round(task.duration / 60_000);
     if (minutes > 0) lines.push(`- duration: ${minutes}m`);
   }
-  if (task.listId) lines.push(`- project: ${task.listId}`);
-  if (task.due_date) lines.push(`- deadline: ${task.due_date}`);
+  if (task.listId) lines.push(`- project: ${oneLine(task.listId)}`);
+  if (task.due_date) lines.push(`- deadline: ${oneLine(task.due_date)}`);
   if (task.priority !== null && task.priority !== undefined) lines.push(`- priority: ${task.priority}`);
-  if (Array.isArray(task.labels) && task.labels.length > 0) lines.push(`- labels: ${task.labels.join(", ")}`);
-  if (Array.isArray(task.tags) && task.tags.length > 0) lines.push(`- tags: ${task.tags.join(", ")}`);
-  if (Array.isArray(task.links) && task.links.length > 0) lines.push(`- links: ${task.links.join(", ")}`);
-  if (task.recurrence) lines.push(`- recurrence: ${task.recurrence}`);
+  if (Array.isArray(task.labels) && task.labels.length > 0) lines.push(`- labels: ${joinOneLine(task.labels)}`);
+  if (Array.isArray(task.tags) && task.tags.length > 0) lines.push(`- tags: ${joinOneLine(task.tags)}`);
+  if (Array.isArray(task.links) && task.links.length > 0) lines.push(`- links: ${joinOneLine(task.links)}`);
+  if (task.recurrence) lines.push(`- recurrence: ${oneLine(task.recurrence)}`);
   lines.push(`- done: ${task.done ? "✓" : "✗"}`);
   lines.push("");
   lines.push("### Notes");
@@ -763,25 +768,25 @@ export function formatTaskDetail(task: Task): string {
 }
 
 function formatTaskLine(task: Task): string {
-  const title = task.title ?? "(untitled)";
+  const title = oneLine(task.title ?? "(untitled)");
   const when = formatWhen(task);
-  const project = task.listId ? ` [project: ${task.listId}]` : "";
+  const project = task.listId ? ` [project: ${oneLine(task.listId)}]` : "";
   const done = task.done ? " ✓" : "";
-  const idTag = ` {id: ${task.id}}`;
+  const idTag = ` {id: ${oneLine(task.id)}}`;
   return `${when}${title}${project}${done}${idTag}`;
 }
 
 function formatWhen(task: Task): string {
   if (task.datetime) {
     const [, time = ""] = task.datetime.split("T");
-    const hhmm = time.slice(0, 5);
+    const hhmm = oneLine(time.slice(0, 5));
     if (task.duration) {
       const end = addMinutes(task.datetime, Math.round(task.duration / 60_000));
       return `[${hhmm}-${end}] `;
     }
     return `[${hhmm}] `;
   }
-  if (task.date) return `[${task.date}] `;
+  if (task.date) return `[${oneLine(task.date)}] `;
   return "(inbox) ";
 }
 

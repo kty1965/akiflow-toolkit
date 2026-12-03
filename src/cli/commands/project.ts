@@ -7,6 +7,7 @@
 import { ValidationError } from "@core/errors/index.ts";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
 import type { Label } from "@core/types.ts";
+import { sanitizeForTerminal } from "@core/utils/sanitize-text.ts";
 import { defineCommand } from "citty";
 import { handleCliError } from "../app.ts";
 
@@ -104,7 +105,7 @@ export function formatLabelsText(labels: Label[]): string {
   const lines = labels.map((label, idx) => {
     const n = String(idx + 1).padStart(3, " ");
     const color = label.color ? ` (${label.color})` : "";
-    return `${n} ${label.name}${color} [${label.id}]`;
+    return sanitizeForTerminal(`${n} ${label.name}${color} [${label.id}]`);
   });
   return `${lines.join("\n")}\n`;
 }
