@@ -175,7 +175,7 @@ export async function registerMcpServer(
 
   if (existingAkiflow !== undefined) {
     const ok = await confirm(
-      `Existing akiflow entry differs:\n${JSON.stringify(existingAkiflow, null, 2)}\nOverwrite with ${describeEntry(entry)}?`,
+      `Existing akiflow entry differs:\n${JSON.stringify(redactEntry(existingAkiflow), null, 2)}\nOverwrite with ${describeEntry(entry)}?`,
     );
     if (!ok) return { state: "cancelled", existing: existingAkiflow };
   }
@@ -189,6 +189,20 @@ export async function registerMcpServer(
     state: existingAkiflow === undefined ? "added" : "updated",
     existing: existingAkiflow,
   };
+}
+
+// The prompt lands in terminals and agent transcripts: show header and env entries
+// (the bearer token, or any secret a user added) by name only.
+function redactEntry(entry: unknown): unknown {
+  if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return entry;
+  const redacted: Record<string, unknown> = { ...(entry as Record<string, unknown>) };
+  for (const key of ["headers", "env"]) {
+    const values = redacted[key];
+    if (typeof values === "object" && values !== null && !Array.isArray(values)) {
+      redacted[key] = Object.fromEntries(Object.keys(values).map((name) => [name, "<redacted>"]));
+    }
+  }
+  return redacted;
 }
 
 function isSameEntry(a: unknown, b: AkiflowMcpEntry): boolean {
