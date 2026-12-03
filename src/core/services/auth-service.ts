@@ -21,8 +21,9 @@ export const PROACTIVE_REFRESH_SKEW_MS = 2 * 60 * 1000;
 const MAX_ACCOUNT_ID_LENGTH = 128;
 
 // Browser readers pick tokens out of stores that other people can write to,
-// so a headless caller must never let one move af to another account. Only an
-// explicit login by the user may switch accounts.
+// so a headless caller must never let one pick af's account: it may only
+// renew the account that is already bound. Only an explicit login by the user
+// may bind a first account or switch to another.
 type AccountPolicy =
   | { mode: "headless" }
   | ({ mode: "interactive"; previousAccountId?: string } & InteractiveAuthOptions);
@@ -75,13 +76,18 @@ export class AuthService {
       if (!this.isExpired(stored)) return stored;
     }
 
+    const boundId = boundAccountId(stored, policy);
+    if (policy.mode === "headless" && boundId === undefined) {
+      throw new AuthSourceMissingError("no Akiflow account is logged in; run 'af auth' in a terminal");
+    }
+
     for (const reader of this.deps.browserReaders) {
       try {
         const extracted = await reader.extract();
         if (extracted) {
           const creds = this.bindAccount(
             await this.tokensToCredentials(extracted, stored),
-            boundAccountId(stored, policy),
+            boundId,
             policy,
             reader.constructor.name,
           );
@@ -240,7 +246,10 @@ export class AuthService {
   // process (CLI vs. MCP server) may have spent ours while we waited: adopt its
   // result, or refresh with the token currently on disk rather than our copy.
   private async refreshStored(creds: Credentials, policy: AccountPolicy): Promise<Credentials | null> {
-    const onDisk = (await this.deps.storage.loadCredentials()) ?? creds;
+    // Nothing on disk means a logout happened meanwhile; refreshing our copy
+    // would log back in.
+    const onDisk = await this.deps.storage.loadCredentials();
+    if (!onDisk) return null;
     if (onDisk.accessToken !== creds.accessToken && !this.isExpiringSoon(onDisk)) return onDisk;
     if (!onDisk.refreshToken) return null;
 
@@ -272,13 +281,15 @@ export class AuthService {
 
   private async recoverTier3Browser(): Promise<Credentials | null> {
     const stored = await this.deps.storage.loadCredentials();
+    const boundId = storedAccountId(stored);
+    if (boundId === undefined) return null;
     for (const reader of this.deps.browserReaders) {
       try {
         const extracted = await reader.extract();
         if (!extracted) continue;
         const newCreds = this.bindAccount(
           await this.tokensToCredentials(extracted, stored),
-          storedAccountId(stored),
+          boundId,
           HEADLESS,
           reader.constructor.name,
         );
@@ -341,7 +352,9 @@ export class AuthService {
   }
 
   // Headless callers get null for any token not proven to be the bound
-  // account, one without a `sub` included, and must keep what is stored.
+  // account, one without a `sub` included, and must keep what is stored. With
+  // no account bound, the only headless caller that reaches here is the
+  // refresh of af's own stored token, whose account it may adopt.
   private bindAccount(
     creds: Credentials,
     boundId: string | undefined,

@@ -235,7 +235,7 @@ Commands you will reach for when running the shared HTTP server.
 - **File locations**: credentials live in `~/.config/akiflow/auth.json`, the HTTP server token in `~/.config/akiflow/mcp-http-token`. To replace the token, run `af service rotate-token` rather than deleting the file. Claude Code set up with the headersHelper needs no new setup.
 - **Log level**: the service sets `LOG_LEVEL=info` so the startup line reaches the log. To debug, change it to `debug` in the unit (`Environment=LOG_LEVEL=debug`, then `daemon-reload`) or in the macOS plist, and restart. Running `af service install` again writes `info` back.
 - **CLI auth and browser login are separate.** Re-running `af auth` does not log in any other browser session (for example, a browser automation tool).
-- **af stays on one Akiflow account.** Automatic recovery (the MCP keep-alive, retries after a 401) refuses a browser token for another account and logs a warning. To switch accounts, run `af auth refresh`, which prints `Switching Akiflow account: <old> -> <new>` before saving.
+- **af stays on one Akiflow account.** Run `af auth` once in a terminal before the first MCP use and again after `af auth logout`: automatic recovery (the MCP keep-alive, retries after a 401) never logs in by itself, and it refuses a browser token for another account with a warning. To switch accounts, run `af auth refresh`, which prints `Switching Akiflow account: <old> -> <new>` before saving.
 
 ### Verifying authentication
 
