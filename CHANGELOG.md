@@ -1,3 +1,10 @@
+## [1.10.6](https://github.com/kty1965/akiflow-toolkit/compare/v1.10.5...v1.10.6) (2026-12-03)
+
+
+### Bug Fixes
+
+* **auth:** harden token intake and probe base url ([e031e23](https://github.com/kty1965/akiflow-toolkit/commit/e031e235d2f846487d32a9d07f88417620267d13))
+
 ## [1.10.5](https://github.com/kty1965/akiflow-toolkit/compare/v1.10.4...v1.10.5) (2026-12-03)
 
 
