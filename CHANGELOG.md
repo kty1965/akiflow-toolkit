@@ -1,3 +1,10 @@
+## [1.10.3](https://github.com/kty1965/akiflow-toolkit/compare/v1.10.2...v1.10.3) (2026-12-03)
+
+
+### Bug Fixes
+
+* **cli:** ignore bun config from the working directory ([449b9a4](https://github.com/kty1965/akiflow-toolkit/commit/449b9a4a484964c0ef84e1e4d5b93145daab911c))
+
 ## [1.10.2](https://github.com/kty1965/akiflow-toolkit/compare/v1.10.1...v1.10.2) (2026-12-03)
 
 
