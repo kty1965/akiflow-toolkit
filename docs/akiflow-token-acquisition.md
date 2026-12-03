@@ -166,7 +166,7 @@ flowchart TD
   end
 
   Reader[ChromeCookieReader.extract]
-  DB -->|SELECT name, encrypted_value FROM cookies<br/>WHERE host_key LIKE '%akiflow.com'<br/>AND name LIKE 'remember_web_%'| Reader
+  DB -->|"SELECT name, encrypted_value FROM cookies<br/>WHERE (host_key LIKE 'akiflow.com'<br/>OR host_key LIKE '%.akiflow.com')<br/>AND name LIKE 'remember_web_%'"| Reader
   Reader -->|macOS Keychain<br/>'Chrome Safe Storage' key| Decrypt[AES-CBC decrypt]
   Decrypt --> Raw["raw bytes<br/>1U:\x.. + base64 Laravel encrypted payload"]
 

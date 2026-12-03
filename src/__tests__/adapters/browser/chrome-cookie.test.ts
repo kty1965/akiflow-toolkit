@@ -1,6 +1,17 @@
-import { describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createCipheriv } from "node:crypto";
-import { _decryptCookieValue, _deriveKey, _removePkcs7Padding } from "@adapters/browser/chrome-cookie.ts";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  _decryptCookieValue,
+  _deriveKey,
+  _removePkcs7Padding,
+  ChromeCookieReader,
+} from "@adapters/browser/chrome-cookie.ts";
+import type { BrowserProfile } from "@core/browser-paths.ts";
+import type { LoggerPort } from "@core/ports/logger-port.ts";
 
 // Chrome on macOS uses 16 bytes of 0x20 (space) as the AES-128-CBC IV
 const AES_IV = Buffer.alloc(16, 0x20);
@@ -140,5 +151,89 @@ describe("decryptCookieValue (end-to-end roundtrip)", () => {
     // Then: returns null OR the padding removal yields mojibake; either way non-matching
     //      (AES-128-CBC will decrypt to garbage; PKCS7 padding check may or may not trigger null.)
     expect(result).not.toBe("secret-token");
+  });
+});
+
+describe("ChromeCookieReader.extract cookie domain matching", () => {
+  const FIXTURE_PASSWORD = "fixture-keychain-password";
+  const silentLogger: LoggerPort = {
+    trace: () => {},
+    debug: () => {},
+    info: () => {},
+    warn: () => {},
+    error: () => {},
+  };
+  const tokenValue = (marker: string) => `{"refresh":"def50200${marker.repeat(250)}"}`;
+
+  let tempDir: string;
+  let cookiesDb: string;
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "akiflow-chrome-"));
+    cookiesDb = join(tempDir, "Cookies");
+  });
+
+  afterEach(async () => {
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  function writeCookiesDb(rows: { host: string; value: string; lastAccess: number }[]): void {
+    const key = _deriveKey(FIXTURE_PASSWORD);
+    const db = new Database(cookiesDb, { create: true });
+    try {
+      db.run("CREATE TABLE cookies (name TEXT, encrypted_value BLOB, host_key TEXT, last_access_utc INTEGER)");
+      const insert = db.prepare("INSERT INTO cookies VALUES (?, ?, ?, ?)");
+      for (const row of rows) {
+        insert.run("remember_web_fixture", encryptAsChromeCookie(row.value, key), row.host, row.lastAccess);
+      }
+    } finally {
+      db.close();
+    }
+  }
+
+  // Inject the password so extract() never shells out to the macOS Keychain.
+  function makeReader(): ChromeCookieReader {
+    const profile: BrowserProfile = {
+      name: "Chrome",
+      profilePath: tempDir,
+      cookiesDb,
+      indexedDbPaths: [],
+      keychainService: "Fixture Safe Storage",
+    };
+    return new ChromeCookieReader(profile, silentLogger, () => FIXTURE_PASSWORD);
+  }
+
+  test.each([
+    "evilakiflow.com",
+    ".evilakiflow.com",
+    "akiflow.com.evil.net",
+  ])("ignores a token-bearing cookie from look-alike host %s", async (host) => {
+    writeCookiesDb([{ host, value: tokenValue("a"), lastAccess: 1 }]);
+
+    expect(await makeReader().extract()).toBeNull();
+  });
+
+  test.each([
+    "akiflow.com",
+    ".akiflow.com",
+    "web.akiflow.com",
+    ".WEB.AKIFLOW.COM",
+  ])("accepts a token-bearing cookie from Akiflow host %s", async (host) => {
+    writeCookiesDb([{ host, value: tokenValue("b"), lastAccess: 1 }]);
+
+    const result = await makeReader().extract();
+
+    expect(result?.refreshToken).toBe(`def50200${"b".repeat(250)}`);
+  });
+
+  test("prefers the Akiflow cookie over a more recently used look-alike cookie", async () => {
+    writeCookiesDb([
+      { host: "evilakiflow.com", value: tokenValue("a"), lastAccess: 2 },
+      { host: ".akiflow.com", value: tokenValue("b"), lastAccess: 1 },
+    ]);
+
+    const result = await makeReader().extract();
+
+    expect(result?.refreshToken).toBe(`def50200${"b".repeat(250)}`);
   });
 });

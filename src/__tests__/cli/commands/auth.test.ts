@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { PassThrough, Writable } from "node:stream";
 import {
   type AuthCommandComponents,
   type AuthServiceApi,
   type CliWriter,
   createAuthCommand,
+  createStdinReader,
   formatStatus,
   logoutCommand,
   refreshCommand,
@@ -235,6 +237,111 @@ describe("createAuthCommand --manual", () => {
     expect(calls.authenticate).toBe(0);
     expect(calls.setManualToken.length).toBe(0);
     expect(calls.getStatus).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// createStdinReader — the default `--manual` prompt
+// ---------------------------------------------------------------------------
+
+describe("createStdinReader", () => {
+  const TOKEN = `def50200${"c".repeat(64)}`;
+
+  function createFakeTtyInput(): PassThrough & { isTTY: true; rawModes: boolean[] } {
+    const rawModes: boolean[] = [];
+    return Object.assign(new PassThrough(), {
+      isTTY: true as const,
+      rawModes,
+      setRawMode(mode: boolean) {
+        rawModes.push(mode);
+      },
+    });
+  }
+
+  function createCapturingOutput(isTTY: boolean): { stream: Writable; text: () => string } {
+    let written = "";
+    const stream = new Writable({
+      write(chunk, _encoding, callback) {
+        written += chunk.toString();
+        callback();
+      },
+    });
+    Object.assign(stream, { isTTY, columns: 80 });
+    return { stream, text: () => written };
+  }
+
+  test("never writes the pasted token to the terminal when stdin is a TTY", async () => {
+    // Given: an interactive terminal on both stdin and stderr
+    const input = createFakeTtyInput();
+    const output = createCapturingOutput(true);
+
+    // When: the user pastes the token and presses Enter
+    const pending = createStdinReader(input, output.stream)();
+    input.write(`${TOKEN}\r`);
+    const answer = await pending;
+
+    // Then: the token is read, the prompt is shown, the token is not echoed,
+    // and the terminal's own echo was turned off while reading
+    expect(answer).toBe(TOKEN);
+    expect(output.text()).toContain("Paste refresh_token");
+    expect(output.text()).not.toContain(TOKEN);
+    expect(input.rawModes[0]).toBe(true);
+    expect(input.rawModes.at(-1)).toBe(false);
+  });
+
+  test("returns an empty answer when the user presses Ctrl+C at the TTY prompt", { timeout: 2_000 }, async () => {
+    // Given: raw mode means Ctrl+C reaches readline instead of raising SIGINT
+    const input = createFakeTtyInput();
+    const output = createCapturingOutput(true);
+
+    // When
+    const pending = createStdinReader(input, output.stream)();
+    input.write("\x03");
+
+    // Then: the prompt settles (the caller reports empty input) and echo is restored
+    expect(await pending).toBe("");
+    expect(input.rawModes.at(-1)).toBe(false);
+  });
+
+  test("reads the token from redirected stdin without echoing it to a terminal stderr", async () => {
+    // Given: `af auth --manual < token.txt` run from a terminal
+    const input = new PassThrough();
+    const output = createCapturingOutput(true);
+
+    // When
+    const pending = createStdinReader(input, output.stream)();
+    input.end(`${TOKEN}\n`);
+    const answer = await pending;
+
+    // Then
+    expect(answer).toBe(TOKEN);
+    expect(output.text()).not.toContain(TOKEN);
+  });
+
+  test("reads a redirected token file that has no trailing newline", async () => {
+    // Given: a token saved with e.g. `printf %s "$TOKEN" > token.txt`
+    const input = new PassThrough();
+    const output = createCapturingOutput(false);
+
+    // When
+    const pending = createStdinReader(input, output.stream)();
+    input.end(TOKEN);
+
+    // Then
+    expect(await pending).toBe(TOKEN);
+  });
+
+  test("reads the token from redirected stdin when stderr is not a terminal", async () => {
+    // Given: fully non-interactive use, e.g. a script piping the token in
+    const input = new PassThrough();
+    const output = createCapturingOutput(false);
+
+    // When
+    const pending = createStdinReader(input, output.stream)();
+    input.end(`${TOKEN}\n`);
+
+    // Then
+    expect(await pending).toBe(TOKEN);
   });
 });
 

@@ -10,6 +10,7 @@ import { existsSync } from "node:fs";
 import { BrowserDataError } from "@core/errors/index.ts";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
 import type { ExtractedToken } from "@core/types.ts";
+import { isAkiflowHost } from "./akiflow-host.ts";
 
 const DEFAULT_PORT = 9222;
 const DEFAULT_LOGIN_TIMEOUT_MS = 5 * 60_000;
@@ -80,6 +81,15 @@ export function isLocalDebuggerUrl(url: string, expectedPort: number): boolean {
   if (u.hostname !== "127.0.0.1" && u.hostname !== "localhost") return false;
   if (u.port !== String(expectedPort)) return false;
   return true;
+}
+
+function isAkiflowPageUrl(url: string | null): boolean {
+  if (!url) return false;
+  try {
+    return isAkiflowHost(new URL(url).hostname);
+  } catch {
+    return false;
+  }
 }
 
 // --- Injection-friendly minimal interfaces --------------------------------
@@ -402,7 +412,7 @@ export class CdpBrowserLogin {
           const json = await res.json();
           if (Array.isArray(json)) {
             const pages = json.filter((entry) => readString(entry, "type") === "page");
-            const akiflowPage = pages.find((entry) => (readString(entry, "url") ?? "").includes("akiflow.com"));
+            const akiflowPage = pages.find((entry) => isAkiflowPageUrl(readString(entry, "url")));
             for (const entry of akiflowPage ? [akiflowPage] : pages) {
               const wsUrl = readString(entry, "webSocketDebuggerUrl");
               if (!wsUrl) continue;
