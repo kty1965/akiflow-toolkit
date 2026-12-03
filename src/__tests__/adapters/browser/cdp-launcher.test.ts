@@ -213,8 +213,34 @@ function makePipeLogin(child: FakeChildProcess, overrides: MakeOptionsOverrides 
   return makeLogin({ chromePath: CHROME_PATH, platform: "darwin", spawnFn: mock(() => child), ...overrides });
 }
 
+interface SentBy {
+  type?: string;
+  documentURL: string;
+  headers?: Record<string, string>;
+}
+
+const WEB_APP_FETCH: SentBy = {
+  type: "Fetch",
+  documentURL: "https://web.akiflow.com/",
+  headers: { Origin: "https://web.akiflow.com" },
+};
+
+function requestWillBeSent(requestId: string, url: string, sentBy: SentBy): Record<string, unknown> {
+  return {
+    method: "Network.requestWillBeSent",
+    params: {
+      requestId,
+      loaderId: "loader-1",
+      documentURL: sentBy.documentURL,
+      request: { url, method: "POST", headers: sentBy.headers ?? {} },
+      ...(sentBy.type === undefined ? {} : { type: sentBy.type }),
+    },
+  };
+}
+
 async function deliverNetworkToken(pipe: FakeBrowserPipe, sessionId: string, body: unknown): Promise<void> {
   await pipe.waitForSessionCommand(sessionId, "Network.enable");
+  pipe.emitSession(sessionId, requestWillBeSent("r1", "https://api.akiflow.com/user/me", WEB_APP_FETCH));
   pipe.emitSession(sessionId, {
     method: "Network.responseReceived",
     params: { requestId: "r1", response: { url: "https://api.akiflow.com/user/me" } },
@@ -440,6 +466,7 @@ describe("waitForLogin", () => {
     expect(ws.sentCommand(0).method).toBe("Network.enable");
     expect(ws.sentCommand(1).method).toBe("Page.enable");
 
+    ws.emitMessage(requestWillBeSent("req-42", "https://api.akiflow.com/oauth/refreshToken", WEB_APP_FETCH));
     ws.emitMessage({
       method: "Network.responseReceived",
       params: {
@@ -484,6 +511,7 @@ describe("waitForLogin", () => {
     const promise = login.waitForLogin(ws);
 
     ws.emit("open");
+    ws.emitMessage(requestWillBeSent("req-99", "https://auth.akiflow.com/oauth/authorize/exchange", WEB_APP_FETCH));
     ws.emitMessage({
       method: "Network.responseReceived",
       params: {
@@ -517,6 +545,7 @@ describe("waitForLogin", () => {
     const promise = login.waitForLogin(ws);
 
     ws.emit("open");
+    ws.emitMessage(requestWillBeSent("req-js", "https://web.akiflow.com/assets/app.js", WEB_APP_FETCH));
     ws.emitMessage({
       method: "Network.responseReceived",
       params: {
@@ -806,38 +835,127 @@ describe("login", () => {
     expect(child.killed).toBe(true);
   });
 
-  describe("only Akiflow https origins can hand over a token", () => {
-    /**
-     * Emits a finished JSON response on a token path and answers its body
-     * request if the launcher asks for one. Returns whether it asked.
-     */
-    async function serveTokenResponse(
-      pipe: FakeBrowserPipe,
-      sessionId: string,
-      requestId: string,
-      url: string,
-      accessToken: string,
-    ): Promise<boolean> {
-      pipe.emitSession(sessionId, {
-        method: "Network.responseReceived",
-        params: { requestId, response: { url, mimeType: "application/json" } },
-      });
-      pipe.emitSession(sessionId, { method: "Network.loadingFinished", params: { requestId } });
-      for (let i = 0; i < 10; i++) {
-        await new Promise((r) => setTimeout(r, 5));
-        const cmd = pipe.sent.find(
-          (m) =>
-            m.sessionId === sessionId && m.method === "Network.getResponseBody" && m.params?.requestId === requestId,
-        );
-        if (cmd?.id !== undefined) {
-          const body = JSON.stringify({ access_token: accessToken });
-          pipe.emitSession(sessionId, { id: cmd.id, result: { body, base64Encoded: false } });
-          return true;
-        }
+  /**
+   * Emits the request record (unless `sentBy` is null) and a finished JSON
+   * response on a token path, and answers its body request if the launcher
+   * asks for one. Returns whether it asked.
+   */
+  async function serveTokenResponse(
+    pipe: FakeBrowserPipe,
+    sessionId: string,
+    requestId: string,
+    url: string,
+    accessToken: string,
+    sentBy: SentBy | null = WEB_APP_FETCH,
+  ): Promise<boolean> {
+    if (sentBy) pipe.emitSession(sessionId, requestWillBeSent(requestId, url, sentBy));
+    pipe.emitSession(sessionId, {
+      method: "Network.responseReceived",
+      params: { requestId, response: { url, mimeType: "application/json" } },
+    });
+    pipe.emitSession(sessionId, { method: "Network.loadingFinished", params: { requestId } });
+    for (let i = 0; i < 10; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+      const cmd = pipe.sent.find(
+        (m) => m.sessionId === sessionId && m.method === "Network.getResponseBody" && m.params?.requestId === requestId,
+      );
+      if (cmd?.id !== undefined) {
+        const body = JSON.stringify({ access_token: accessToken });
+        pipe.emitSession(sessionId, { id: cmd.id, result: { body, base64Encoded: false } });
+        return true;
       }
-      return false;
     }
+    return false;
+  }
 
+  /** Starts a login over the fake pipe and waits until the page session has enabled Network. */
+  async function startPipeLogin() {
+    const child = new FakeChildProcess();
+    const validateTokenFn = mock(async (_token: ExtractedToken) => true);
+    const promise = makePipeLogin(child, { validateTokenFn }).login();
+    const sessionId = await child.pipe.waitForAttach();
+    await child.pipe.waitForSessionCommand(sessionId, "Network.enable");
+    return { pipe: child.pipe, sessionId, validateTokenFn, promise };
+  }
+
+  describe("only requests the Akiflow web app sent can hand over a token", () => {
+    const REFRESH_URL = "https://web.akiflow.com/oauth/refreshToken";
+
+    test.each<[string, SentBy | null]>([
+      [
+        "a form POST navigation from another site",
+        {
+          type: "Document",
+          documentURL: REFRESH_URL,
+          headers: { Origin: "https://evil.example", "Content-Type": "application/x-www-form-urlencoded" },
+        },
+      ],
+      ["a navigation with no Origin header", { type: "Document", documentURL: REFRESH_URL }],
+      ["a fetch from a non-Akiflow document", { type: "Fetch", documentURL: "https://evil.example/" }],
+      ["a fetch from a plain-http Akiflow document", { type: "Fetch", documentURL: "http://web.akiflow.com/" }],
+      [
+        "a fetch whose Origin is another site",
+        { type: "Fetch", documentURL: "https://web.akiflow.com/", headers: { origin: "https://evil.example" } },
+      ],
+      [
+        "a fetch from an opaque origin",
+        { type: "XHR", documentURL: "https://web.akiflow.com/", headers: { Origin: "null" } },
+      ],
+      ["a request with no resource type", { documentURL: "https://web.akiflow.com/" }],
+      ["a response with no request record", null],
+    ])("ignores %s and captures the web app's own fetch", async (_label, sentBy) => {
+      // Given
+      const { pipe, sessionId, validateTokenFn, promise } = await startPipeLogin();
+
+      // When: the hostile response arrives before the web app's own
+      const hostileRead = await serveTokenResponse(pipe, sessionId, "evil", REFRESH_URL, "ATTACKER", sentBy);
+      const realRead = await serveTokenResponse(pipe, sessionId, "real", REFRESH_URL, "VICTIM");
+
+      // Then
+      const token = await promise;
+      expect(hostileRead).toBe(false);
+      expect(realRead).toBe(true);
+      expect(token?.accessToken).toBe("VICTIM");
+      expect(validateTokenFn).toHaveBeenCalledTimes(1);
+      expect(validateTokenFn.mock.calls[0]?.[0].accessToken).toBe("VICTIM");
+    });
+
+    test("captures an XHR that an Akiflow page sent without an Origin header", async () => {
+      // Given
+      const { pipe, sessionId, promise } = await startPipeLogin();
+
+      // When
+      const read = await serveTokenResponse(pipe, sessionId, "xhr", "https://auth.akiflow.com/oauth/token", "AT", {
+        type: "XHR",
+        documentURL: "https://web.akiflow.com/auth/login",
+      });
+
+      // Then
+      expect(read).toBe(true);
+      expect((await promise)?.accessToken).toBe("AT");
+    });
+
+    test("judges a redirected request again on each hop", async () => {
+      // Given
+      const { pipe, sessionId, promise } = await startPipeLogin();
+
+      // When: the web app's fetch is redirected across origins, so its next hop carries Origin: null
+      pipe.emitSession(sessionId, requestWillBeSent("hop", REFRESH_URL, WEB_APP_FETCH));
+      const hopRead = await serveTokenResponse(pipe, sessionId, "hop", REFRESH_URL, "ATTACKER", {
+        type: "Fetch",
+        documentURL: "https://web.akiflow.com/",
+        headers: { Origin: "null" },
+      });
+      const realRead = await serveTokenResponse(pipe, sessionId, "real", REFRESH_URL, "VICTIM");
+
+      // Then
+      expect(hopRead).toBe(false);
+      expect(realRead).toBe(true);
+      expect((await promise)?.accessToken).toBe("VICTIM");
+    });
+  });
+
+  describe("only Akiflow https origins can hand over a token", () => {
     test.each([
       "https://evil.example/oauth/token",
       "https://akiflow.com.evil.net/oauth/token",

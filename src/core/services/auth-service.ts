@@ -39,18 +39,22 @@ export interface AuthServiceDeps {
 }
 
 export class AuthService {
-  private refreshPromise: Promise<TokenRefreshResponse> | null = null;
+  // Keyed by refresh token: a caller must never receive the exchange of a
+  // token it did not ask for, which may belong to another account.
+  private readonly inflightRefreshes = new Map<string, Promise<TokenRefreshResponse>>();
   private storedRefreshPromise: Promise<Credentials | null> | null = null;
 
   constructor(private readonly deps: AuthServiceDeps) {}
 
-  private async refreshOnce(refreshToken: string): Promise<TokenRefreshResponse> {
-    if (!this.refreshPromise) {
-      this.refreshPromise = this.deps.refreshAccessToken(refreshToken).finally(() => {
-        this.refreshPromise = null;
+  private refreshOnce(refreshToken: string): Promise<TokenRefreshResponse> {
+    let pending = this.inflightRefreshes.get(refreshToken);
+    if (!pending) {
+      pending = this.deps.refreshAccessToken(refreshToken).finally(() => {
+        this.inflightRefreshes.delete(refreshToken);
       });
+      this.inflightRefreshes.set(refreshToken, pending);
     }
-    return this.refreshPromise;
+    return pending;
   }
 
   async authenticate(): Promise<Credentials> {
@@ -66,7 +70,7 @@ export class AuthService {
     // have no browser to fall back to. Refreshing slightly early keeps an
     // in-flight request from racing the expiry.
     if (stored) {
-      const refreshed = await this.recoverTier1Refresh(stored);
+      const refreshed = await this.recoverTier1Refresh(stored, policy);
       if (refreshed) return refreshed;
       if (!this.isExpired(stored)) return stored;
     }
@@ -173,7 +177,7 @@ export class AuthService {
     }
 
     // Tier 1 — refresh access token
-    const tier1 = await this.recoverTier1Refresh(lastCreds);
+    const tier1 = await this.recoverTier1Refresh(lastCreds, HEADLESS);
     if (tier1) {
       try {
         return await fn(tier1.accessToken);
@@ -212,18 +216,18 @@ export class AuthService {
     throw lastUnauthorized;
   }
 
-  private async recoverTier1Refresh(creds: Credentials): Promise<Credentials | null> {
+  private async recoverTier1Refresh(creds: Credentials, policy: AccountPolicy): Promise<Credentials | null> {
     try {
-      return await this.refreshStoredOnce(creds);
+      return await this.refreshStoredOnce(creds, policy);
     } catch (err) {
       this.deps.logger.debug("[auth] tier 1 refresh failed", { err: String(err) });
       return null;
     }
   }
 
-  private refreshStoredOnce(creds: Credentials): Promise<Credentials | null> {
+  private refreshStoredOnce(creds: Credentials, policy: AccountPolicy): Promise<Credentials | null> {
     if (!this.storedRefreshPromise) {
-      const run = () => this.refreshStored(creds);
+      const run = () => this.refreshStored(creds, policy);
       const locked = this.deps.storage.withRefreshLock ? this.deps.storage.withRefreshLock(run) : run();
       this.storedRefreshPromise = locked.finally(() => {
         this.storedRefreshPromise = null;
@@ -235,20 +239,25 @@ export class AuthService {
   // Must run under the refresh lock. Akiflow rotates refresh tokens, so another
   // process (CLI vs. MCP server) may have spent ours while we waited: adopt its
   // result, or refresh with the token currently on disk rather than our copy.
-  private async refreshStored(creds: Credentials): Promise<Credentials | null> {
+  private async refreshStored(creds: Credentials, policy: AccountPolicy): Promise<Credentials | null> {
     const onDisk = (await this.deps.storage.loadCredentials()) ?? creds;
     if (onDisk.accessToken !== creds.accessToken && !this.isExpiringSoon(onDisk)) return onDisk;
     if (!onDisk.refreshToken) return null;
 
     const refreshed = await this.refreshOnce(onDisk.refreshToken);
-    const newCreds: Credentials = {
-      ...onDisk,
-      accessToken: refreshed.access_token,
-      refreshToken: refreshed.refresh_token ?? onDisk.refreshToken,
-      expiresAt: Date.now() + refreshed.expires_in * 1000,
-      savedAt: new Date().toISOString(),
-      accountId: onDisk.accountId ?? accountIdFromAccessToken(refreshed.access_token),
-    };
+    const newCreds = this.bindAccount(
+      {
+        ...onDisk,
+        accessToken: refreshed.access_token,
+        refreshToken: refreshed.refresh_token ?? onDisk.refreshToken,
+        expiresAt: Date.now() + refreshed.expires_in * 1000,
+        savedAt: new Date().toISOString(),
+      },
+      boundAccountId(onDisk, policy),
+      policy,
+      "refresh",
+    );
+    if (!newCreds) return null;
     await this.deps.storage.saveCredentials(newCreds);
     return newCreds;
   }

@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { AuthSourceMissingError } from "@core/errors/index.ts";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
-import { PROACTIVE_REFRESH_SKEW_MS } from "@core/services/auth-service.ts";
-import type { Credentials } from "@core/types.ts";
+import { AuthService, PROACTIVE_REFRESH_SKEW_MS } from "@core/services/auth-service.ts";
+import type { Credentials, TokenRefreshResponse } from "@core/types.ts";
 import {
   AuthKeepAlive,
   KEEP_ALIVE_MAX_INTERVAL_MS,
@@ -148,6 +148,52 @@ describe("AuthKeepAlive", () => {
       // Then: no throw, logged, and retried later
       expect(next).toBe(KEEP_ALIVE_RETRY_INTERVAL_MS);
       expect(logger.debugCalls).toEqual(["[auth] keep-alive refresh failed"]);
+    });
+
+    test("a refresh that comes back for another account is refused and the stored credentials are kept", async () => {
+      // Given: credentials bound to 1001 inside the refresh window, whose refresh returns 2002
+      const jwtFor = (sub: string) => {
+        const part = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
+        return `${part({ alg: "RS256" })}.${part({ sub, exp: 4102444800 })}.${"s".repeat(43)}`;
+      };
+      const stored: Credentials = {
+        ...makeCredentials(Date.now() + 60 * 1000),
+        accessToken: jwtFor("1001"),
+        accountId: "1001",
+      };
+      let current: Credentials | null = stored;
+      const saves: Credentials[] = [];
+      const refreshCalls: string[] = [];
+      const warnings: string[] = [];
+      const auth = new AuthService({
+        storage: {
+          saveCredentials: async (creds) => {
+            saves.push(creds);
+            current = creds;
+          },
+          loadCredentials: async () => current,
+          clearCredentials: async () => {
+            current = null;
+          },
+          getConfigDir: () => "/tmp/test-config",
+        },
+        browserReaders: [],
+        refreshAccessToken: async (token): Promise<TokenRefreshResponse> => {
+          refreshCalls.push(token);
+          return { token_type: "Bearer", expires_in: 1800, access_token: jwtFor("2002"), refresh_token: "rotated" };
+        },
+        logger: { ...createLogger(), warn: (message: string) => warnings.push(message) },
+      });
+      const keepAlive = new AuthKeepAlive({ auth, logger: createLogger() });
+
+      // When
+      await keepAlive.tick();
+
+      // Then: the stored token was exchanged, but nothing was saved
+      expect(refreshCalls).toEqual(["refresh"]);
+      expect(saves).toHaveLength(0);
+      expect(current).toEqual(stored);
+      expect(warnings).toHaveLength(1);
     });
   });
 
