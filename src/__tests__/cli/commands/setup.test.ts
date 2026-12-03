@@ -472,3 +472,64 @@ describe("formatAuthStatus", () => {
     ).toBe("active");
   });
 });
+
+// ---------------------------------------------------------------------------
+// runSetupTarget — http server reachability hint
+// ---------------------------------------------------------------------------
+
+describe("runSetupTarget — http server hint", () => {
+  test("points at 'af service install' when nothing answers at the url", async () => {
+    // Given: no server listening
+    const target = resolveSetupTarget("claude-code", { home, platform: "darwin" });
+    const { stream, chunks } = createCapturingStream();
+
+    // When: registering the http entry
+    await runSetupTarget(
+      target,
+      createComponents(),
+      stream,
+      rejectingConfirm(),
+      buildHttpEntry("tok"),
+      async () => false,
+    );
+
+    // Then: the output tells the user how to start the server
+    const output = chunks.join("");
+    expect(output).toContain("Nothing answers at http://127.0.0.1:7823/mcp");
+    expect(output).toContain("af service install");
+  });
+
+  test("confirms a running server, also when the entry was already registered", async () => {
+    // Given: the http entry already registered and a server answering
+    const target = resolveSetupTarget("claude-code", { home, platform: "darwin" });
+    await registerMcpServer(target.configPath, buildHttpEntry("tok"), rejectingConfirm());
+    const { stream, chunks } = createCapturingStream();
+
+    // When: running setup again
+    await runSetupTarget(
+      target,
+      createComponents(),
+      stream,
+      rejectingConfirm(),
+      buildHttpEntry("tok"),
+      async () => true,
+    );
+
+    // Then: it reports the server as up and does not suggest installing it
+    const output = chunks.join("");
+    expect(output).toContain("Already registered");
+    expect(output).toContain("The HTTP server is up");
+    expect(output).not.toContain("af service install");
+  });
+
+  test("stdio entries skip the probe", async () => {
+    // Given: a probe that must not run
+    const target = resolveSetupTarget("claude-code", { home, platform: "darwin" });
+    const { stream } = createCapturingStream();
+
+    // When / Then: registering stdio never probes
+    await runSetupTarget(target, createComponents(), stream, rejectingConfirm(), AKIFLOW_MCP_ENTRY, async () => {
+      throw new Error("probe should not run for stdio");
+    });
+  });
+});
