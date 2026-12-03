@@ -4,7 +4,7 @@
 // by AuthService.withAuth. Retries are composed at the service layer (ADR-0014).
 // ---------------------------------------------------------------------------
 
-import { ApiSchemaError, NetworkError } from "@core/errors/index.ts";
+import { ApiSchemaError, NetworkError, ValidationError } from "@core/errors/index.ts";
 import type { AkiflowHttpPort, CreatedTaskFromActionItem, ListTasksParams } from "@core/ports/akiflow-http-port.ts";
 import type { LoggerPort } from "@core/ports/logger-port.ts";
 import type {
@@ -155,11 +155,11 @@ export class AkiflowHttpAdapter implements AkiflowHttpPort {
    * (live-probed: PATCH /v5/time_slots, not the complex v3 calendar-event
    * envelope createEvent needs) — no calendar-identity resolution required.
    */
-  async createTimeSlot(token: string, input: CreateTimeSlotInput): Promise<ApiResponse<TimeSlot[]>> {
+  async createTimeSlot(token: string, input: CreateTimeSlotInput & { id: string }): Promise<ApiResponse<TimeSlot[]>> {
     const nowIso = new Date().toISOString();
     const toUtc = (s: string) => `${new Date(s).toISOString().slice(0, 19)}.000Z`;
     const rawSlot = {
-      id: crypto.randomUUID(),
+      id: input.id,
       calendar_id: input.calendarId,
       title: input.title,
       description: input.description ?? null,
@@ -229,7 +229,7 @@ export class AkiflowHttpAdapter implements AkiflowHttpPort {
    * (their v5-PATCH attempt 405'd; POST /v3/events with resolved identity is
    * what actually works).
    */
-  async createEvent(token: string, input: CreateEventInput): Promise<ApiResponse<CalendarEvent[]>> {
+  async createEvent(token: string, input: CreateEventInput & { id: string }): Promise<ApiResponse<CalendarEvent[]>> {
     const calendars = await this.getCalendars(token);
     const calendar = calendars.data.find((c) => c.id === input.calendarId);
     if (!calendar) {
@@ -244,7 +244,7 @@ export class AkiflowHttpAdapter implements AkiflowHttpPort {
     const nowIso = new Date().toISOString();
 
     const rawEvent = {
-      id: crypto.randomUUID(),
+      id: input.id,
       title: input.title,
       description: input.description ?? null,
       start_time: allDay ? null : toUtc(input.startDatetime),
@@ -351,6 +351,9 @@ export class AkiflowHttpAdapter implements AkiflowHttpPort {
     if (!calendar) {
       throw new ApiSchemaError(`deleteEvent: calendar ${calendarId} not found — call get_calendars first`);
     }
+    if (calendar.readOnly) {
+      throw new ApiSchemaError(`deleteEvent: calendar "${calendar.name}" is read-only`);
+    }
 
     const rawEvent = {
       id: eventId,
@@ -379,7 +382,11 @@ export class AkiflowHttpAdapter implements AkiflowHttpPort {
   }
 
   async getRecording(token: string, id: string): Promise<Recording> {
-    const res = await this.request<{ data: unknown }>("GET", `${AKI_API_BASE_URL}/recordings/${id}`, token);
+    const res = await this.request<{ data: unknown }>(
+      "GET",
+      `${AKI_API_BASE_URL}/recordings/${akiPathSegment(id, "id")}`,
+      token,
+    );
     return mapRecording(res.data);
   }
 
@@ -395,7 +402,11 @@ export class AkiflowHttpAdapter implements AkiflowHttpPort {
   }
 
   async getMeetingBrief(token: string, id: string): Promise<MeetingBrief> {
-    const res = await this.request<{ data: unknown }>("GET", `${AKI_API_BASE_URL}/researches/${id}`, token);
+    const res = await this.request<{ data: unknown }>(
+      "GET",
+      `${AKI_API_BASE_URL}/researches/${akiPathSegment(id, "id")}`,
+      token,
+    );
     return mapMeetingBrief(res.data);
   }
 
@@ -404,9 +415,11 @@ export class AkiflowHttpAdapter implements AkiflowHttpPort {
     recordingId: string,
     actionItemId: string,
   ): Promise<CreatedTaskFromActionItem> {
+    const recording = akiPathSegment(recordingId, "recordingId");
+    const actionItem = akiPathSegment(actionItemId, "actionItemId");
     const raw = await this.request<unknown>(
       "POST",
-      `${AKI_API_BASE_URL}/recordings/createTaskFromActionItem/${recordingId}/${actionItemId}`,
+      `${AKI_API_BASE_URL}/recordings/createTaskFromActionItem/${recording}/${actionItem}`,
       token,
     );
     const created = asDataArray(raw)[0] as { id?: unknown; title?: unknown } | undefined;
@@ -415,6 +428,15 @@ export class AkiflowHttpAdapter implements AkiflowHttpPort {
       title: typeof created?.title === "string" ? created.title : null,
     };
   }
+}
+
+// encodeURIComponent leaves "." and ".." untouched, and URL parsing still
+// resolves them as dot segments, so they must be refused rather than encoded.
+function akiPathSegment(value: string, field: string): string {
+  if (value === "" || value === "." || value === "..") {
+    throw new ValidationError(`${field} is not a valid Akiflow id: "${value}"`, field);
+  }
+  return encodeURIComponent(value);
 }
 
 function assertApiResponseArray(value: unknown, label: string): void {

@@ -4,7 +4,7 @@
 // Retries follow ADR-0014; 401 handled by AuthService.withAuth.
 // ---------------------------------------------------------------------------
 
-import { ApiSchemaError } from "../errors/index.ts";
+import { ApiSchemaError, NetworkError } from "../errors/index.ts";
 import type { AkiflowHttpPort, CreatedTaskFromActionItem } from "../ports/akiflow-http-port.ts";
 import type { CachePort } from "../ports/cache-port.ts";
 import type { LoggerPort } from "../ports/logger-port.ts";
@@ -31,6 +31,13 @@ const WRITE_RETRY_POLICY: RetryPolicy = {
   multiplier: 2,
   jitter: "full",
   retryable: isRetryable,
+};
+
+// A server-side create has no client id to dedupe on: after a 5xx or a lost
+// response it may already have run, so only a 429 (refused up front) is replayed.
+const SERVER_CREATE_RETRY_POLICY: RetryPolicy = {
+  ...WRITE_RETRY_POLICY,
+  retryable: (err) => err instanceof NetworkError && err.status === 429,
 };
 
 export interface CreateTaskInput {
@@ -199,8 +206,9 @@ export class TaskCommandService {
   }
 
   async createEvent(input: CreateEventInput): Promise<CalendarEvent> {
+    const withId = { ...input, id: input.id ?? crypto.randomUUID() };
     const res = await withRetry(
-      () => this.deps.auth.withAuth((token) => this.deps.http.createEvent(token, input)),
+      () => this.deps.auth.withAuth((token) => this.deps.http.createEvent(token, withId)),
       WRITE_RETRY_POLICY,
     );
     const event = res.data[0];
@@ -238,13 +246,14 @@ export class TaskCommandService {
     return withRetry(
       () =>
         this.deps.auth.withAuth((token) => this.deps.http.createTaskFromActionItem(token, recordingId, actionItemId)),
-      WRITE_RETRY_POLICY,
+      SERVER_CREATE_RETRY_POLICY,
     );
   }
 
   async createTimeSlot(input: CreateTimeSlotInput): Promise<TimeSlot> {
+    const withId = { ...input, id: input.id ?? crypto.randomUUID() };
     const res = await withRetry(
-      () => this.deps.auth.withAuth((token) => this.deps.http.createTimeSlot(token, input)),
+      () => this.deps.auth.withAuth((token) => this.deps.http.createTimeSlot(token, withId)),
       WRITE_RETRY_POLICY,
     );
     const slot = res.data[0];

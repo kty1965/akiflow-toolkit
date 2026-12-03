@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { AkiflowHttpAdapter } from "@adapters/http/akiflow-api.ts";
 import { ApiSchemaError, NetworkError } from "@core/errors/index.ts";
 import type { AkiflowHttpPort } from "@core/ports/akiflow-http-port.ts";
 import type { CacheMeta, CachePort, PendingEntry } from "@core/ports/cache-port.ts";
@@ -734,6 +735,148 @@ describe("TaskCommandService", () => {
       // When / Then: ApiSchemaError and cache was NOT touched
       await expect(service.createTask({ title: "x" })).rejects.toBeInstanceOf(ApiSchemaError);
       expect(cache.upsertCalls).toHaveLength(0);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Non-idempotent writes under WRITE_RETRY_POLICY: a 5xx or dropped response
+  // can follow a write the server already applied, so a replay must either
+  // carry the same client id (upsert, no duplicate) or not happen at all.
+  // -------------------------------------------------------------------------
+
+  describe("retried creates keep one identity", () => {
+    const originalFetch = globalThis.fetch;
+
+    afterEach(() => {
+      globalThis.fetch = originalFetch;
+    });
+
+    const writableCalendars = {
+      success: true,
+      message: null,
+      data: [
+        {
+          id: "cal-rw",
+          title: "Work",
+          connector_id: "google",
+          read_only: false,
+          origin_id: "o-rw",
+          akiflow_account_id: "a1",
+          origin_account_id: "oa1",
+        },
+      ],
+    };
+
+    function failFirstWrite(writeMethod: string, writePath: string): Array<{ id: unknown }> {
+      const writes: Array<{ id: unknown }> = [];
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        const method = init?.method ?? "GET";
+        if (method === "GET" && url.pathname === "/v3/calendars") {
+          return new Response(JSON.stringify(writableCalendars), { status: 200 });
+        }
+        if (method === writeMethod && url.pathname === writePath) {
+          const sent = JSON.parse(String(init?.body))[0];
+          writes.push({ id: sent.id });
+          if (writes.length === 1) return new Response("upstream timeout", { status: 503 });
+          return new Response(JSON.stringify({ success: true, message: null, data: [sent] }), { status: 200 });
+        }
+        throw new Error(`unexpected request in test: ${method} ${url.href}`);
+      }) as typeof fetch;
+      return writes;
+    }
+
+    function buildService(): TaskCommandService {
+      return new TaskCommandService({
+        auth: buildAuth(),
+        http: new AkiflowHttpAdapter("c", createLogger()),
+        logger: createLogger(),
+      });
+    }
+
+    test("createEvent retried after a 503 re-sends the same event id", async () => {
+      // Given: the first POST /v3/events fails with a retryable 503
+      const writes = failFirstWrite("POST", "/v3/events");
+
+      // When: the event is created
+      await buildService().createEvent({
+        calendarId: "cal-rw",
+        title: "Sync",
+        startDatetime: "2026-04-16T10:00:00Z",
+        endDatetime: "2026-04-16T11:00:00Z",
+      });
+
+      // Then: both attempts carry one UUID, so the replay upserts instead of duplicating
+      expect(writes).toHaveLength(2);
+      expect(writes[0]?.id).toMatch(/^[0-9a-f-]{36}$/i);
+      expect(writes[1]?.id).toBe(writes[0]?.id);
+    });
+
+    test("createTimeSlot retried after a 503 re-sends the same slot id", async () => {
+      // Given: the first PATCH /v5/time_slots fails with a retryable 503
+      const writes = failFirstWrite("PATCH", "/v5/time_slots");
+
+      // When: the time slot is created
+      await buildService().createTimeSlot({
+        calendarId: "cal-rw",
+        title: "Deep work",
+        startDatetime: "2026-04-16T09:00:00Z",
+        endDatetime: "2026-04-16T10:00:00Z",
+      });
+
+      // Then: both attempts carry one UUID
+      expect(writes).toHaveLength(2);
+      expect(writes[0]?.id).toMatch(/^[0-9a-f-]{36}$/i);
+      expect(writes[1]?.id).toBe(writes[0]?.id);
+    });
+  });
+
+  describe("createTaskFromActionItem does not replay a server-side create", () => {
+    function actionItemService(failures: Error[]): { service: TaskCommandService; attempts: () => number } {
+      let attempts = 0;
+      const port: AkiflowHttpPort = {
+        ...createHttp().port,
+        async createTaskFromActionItem() {
+          const failure = failures[attempts];
+          attempts++;
+          if (failure) throw failure;
+          return { id: "task-1", title: "Write doc" };
+        },
+      } as AkiflowHttpPort;
+      return {
+        service: new TaskCommandService({ auth: buildAuth(), http: port, logger: createLogger() }),
+        attempts: () => attempts,
+      };
+    }
+
+    test("a 5xx is surfaced after one attempt (the task may already exist)", async () => {
+      // Given: the server answers 503 after possibly creating the task
+      const { service, attempts } = actionItemService([new NetworkError("down", 503)]);
+
+      // When/Then: no replay
+      await expect(service.createTaskFromActionItem("rec-1", "ai-1")).rejects.toBeInstanceOf(NetworkError);
+      expect(attempts()).toBe(1);
+    });
+
+    test("a status-less network error is surfaced after one attempt (response lost)", async () => {
+      // Given: the connection drops with no HTTP status
+      const { service, attempts } = actionItemService([new NetworkError("fetch failed: socket hang up")]);
+
+      // When/Then: no replay
+      await expect(service.createTaskFromActionItem("rec-1", "ai-1")).rejects.toBeInstanceOf(NetworkError);
+      expect(attempts()).toBe(1);
+    });
+
+    test("a 429 is still retried (rejected before the create ran)", async () => {
+      // Given: the first attempt is rate-limited
+      const { service, attempts } = actionItemService([new NetworkError("slow down", 429)]);
+
+      // When: the task is created
+      const created = await service.createTaskFromActionItem("rec-1", "ai-1");
+
+      // Then: the second attempt succeeds
+      expect(attempts()).toBe(2);
+      expect(created.id).toBe("task-1");
     });
   });
 });

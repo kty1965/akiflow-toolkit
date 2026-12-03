@@ -135,6 +135,9 @@ export interface Calendar {
 // Create event input (service + port level — adapter resolves calendar
 // identity and constructs the full Akiflow v3 write envelope internally)
 export interface CreateEventInput {
+  // Client-generated and reused across retries, so a replayed create upserts
+  // the same record instead of duplicating it.
+  id?: string;
   calendarId: string;
   title: string;
   startDatetime: string; // ISO 8601
@@ -213,6 +216,9 @@ export interface TimeSlot {
 // pattern as tasks (live-probed: PATCH /v5/time_slots, not the complex v3
 // calendar-event envelope), so no calendar-identity resolution needed.
 export interface CreateTimeSlotInput {
+  // Client-generated and reused across retries, so a replayed create upserts
+  // the same record instead of duplicating it.
+  id?: string;
   calendarId: string;
   title: string;
   startDatetime: string; // ISO 8601
