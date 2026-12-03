@@ -1,3 +1,10 @@
+## [1.10.4](https://github.com/kty1965/akiflow-toolkit/compare/v1.10.3...v1.10.4) (2026-12-03)
+
+
+### Bug Fixes
+
+* **api:** harden request ids, guards and retries ([f45532d](https://github.com/kty1965/akiflow-toolkit/commit/f45532db62036b817415074fa84f2a790177d66c))
+
 ## [1.10.3](https://github.com/kty1965/akiflow-toolkit/compare/v1.10.2...v1.10.3) (2026-12-03)
 
 
