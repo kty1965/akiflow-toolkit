@@ -1,3 +1,28 @@
+# [1.11.0](https://github.com/kty1965/akiflow-toolkit/compare/v1.10.8...v1.11.0) (2026-12-04)
+
+
+### Bug Fixes
+
+* **auth:** bind legacy credentials to their stored token's account ([8abe08b](https://github.com/kty1965/akiflow-toolkit/commit/8abe08b43ff1287eaa3e7cb6edc5d563b24fa2eb))
+* **auth:** bind stored refreshes and key in-flight refreshes by token ([7fa4e28](https://github.com/kty1965/akiflow-toolkit/commit/7fa4e28ce7fc828491f5a71a46d471990af713aa))
+* **auth:** keep automatic recovery on the account af is logged in to ([524da5b](https://github.com/kty1965/akiflow-toolkit/commit/524da5b85fc166cc9df1e62827233e9f1e0330dd))
+* **auth:** never let a headless caller pick the account ([05361c8](https://github.com/kty1965/akiflow-toolkit/commit/05361c8e55c6a0b04089a274f69c0a0e6d351fc6))
+* **auth:** take cdp login tokens only from akiflow https origins ([64dae89](https://github.com/kty1965/akiflow-toolkit/commit/64dae8937875559f055b38d512ad60206ed7e182))
+* **browser:** scan indexeddb files for jwts in linear time ([1c04609](https://github.com/kty1965/akiflow-toolkit/commit/1c046095e4e0ea708c4c34cc0de67b7204e78054))
+* **cdp:** accept a login token only from the web app's own requests ([edceb82](https://github.com/kty1965/akiflow-toolkit/commit/edceb82fd05b4fca8b13c7f79696e030c6b3f7f3)), closes [#128](https://github.com/kty1965/akiflow-toolkit/issues/128)
+* **mcp:** cap the challenge body while reading it ([1f23847](https://github.com/kty1965/akiflow-toolkit/commit/1f23847632c39bd03e5280302ae1a291c10ad224))
+* **mcp:** keep server priority and bracket text from forging result tags ([51ea2a2](https://github.com/kty1965/akiflow-toolkit/commit/51ea2a20caefc6775b20976c5177d66251ea7adc))
+* **mcp:** quote multi-line third-party text in tool results ([95b1237](https://github.com/kty1965/akiflow-toolkit/commit/95b1237b50dad30d1bffc92c5e7e20af8f4b5a5a)), closes [#123](https://github.com/kty1965/akiflow-toolkit/issues/123)
+* **mcp:** run the http server's idle timeout on the pre-auth tier ([f32fe0b](https://github.com/kty1965/akiflow-toolkit/commit/f32fe0bf87046871bf2a4591c838ca41ccadcab1))
+* **mcp:** time out connections that have not shown a credential ([86c52db](https://github.com/kty1965/akiflow-toolkit/commit/86c52dba47efa385063d9740bd9a800a155d9205))
+* **package:** require bun 1.4, the line the security bounds are tested on ([20b4e29](https://github.com/kty1965/akiflow-toolkit/commit/20b4e2907c70f31f8f8e7e5f9c0bbe75a9d95c7f))
+* **release:** keep compiled binaries out of the npm package ([3effe20](https://github.com/kty1965/akiflow-toolkit/commit/3effe205012685d021ab8f5712e51c51bc2e1d85))
+
+
+### Features
+
+* **auth:** ask before a login switches the akiflow account ([8199c74](https://github.com/kty1965/akiflow-toolkit/commit/8199c74e1e48dbc2d093bb63014225ae1ff2d3e2))
+
 ## [1.10.8](https://github.com/kty1965/akiflow-toolkit/compare/v1.10.7...v1.10.8) (2026-12-03)
 
 
